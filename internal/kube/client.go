@@ -174,25 +174,42 @@ func (c *Client) do(ctx context.Context, method, path, contentType string, body,
 
 func esc(s string) string { return url.PathEscape(s) }
 
-func deploymentPath(ns, name string) string {
-	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", esc(ns), esc(name))
+// WorkloadResource returns the apps/v1 resource of a workload kind
+// (Deployment, StatefulSet, DaemonSet), or "" for any other kind.
+func WorkloadResource(kind string) string {
+	switch kind {
+	case "Deployment":
+		return "deployments"
+	case "StatefulSet":
+		return "statefulsets"
+	case "DaemonSet":
+		return "daemonsets"
+	}
+	return ""
 }
 
-func (c *Client) GetDeployment(ctx context.Context, ns, name string) (*Deployment, error) {
-	var d Deployment
-	if err := c.do(ctx, http.MethodGet, deploymentPath(ns, name), "", nil, &d); err != nil {
-		return nil, err
-	}
-	return &d, nil
+func workloadPath(resource, ns, name string) string {
+	return fmt.Sprintf("/apis/apps/v1/namespaces/%s/%s/%s", esc(ns), resource, esc(name))
 }
 
-// PatchDeployment applies a JSON merge patch.
-func (c *Client) PatchDeployment(ctx context.Context, ns, name string, patch any) (*Deployment, error) {
-	var d Deployment
-	if err := c.do(ctx, http.MethodPatch, deploymentPath(ns, name), contentMergePatch, patch, &d); err != nil {
+// GetWorkload reads a Deployment, StatefulSet or DaemonSet; resource comes
+// from WorkloadResource.
+func (c *Client) GetWorkload(ctx context.Context, resource, ns, name string) (*Workload, error) {
+	var w Workload
+	if err := c.do(ctx, http.MethodGet, workloadPath(resource, ns, name), "", nil, &w); err != nil {
 		return nil, err
 	}
-	return &d, nil
+	return &w, nil
+}
+
+// PatchWorkload applies a JSON merge patch to a Deployment, StatefulSet or
+// DaemonSet.
+func (c *Client) PatchWorkload(ctx context.Context, resource, ns, name string, patch any) (*Workload, error) {
+	var w Workload
+	if err := c.do(ctx, http.MethodPatch, workloadPath(resource, ns, name), contentMergePatch, patch, &w); err != nil {
+		return nil, err
+	}
+	return &w, nil
 }
 
 func (c *Client) GetNode(ctx context.Context, name string) (*Node, error) {

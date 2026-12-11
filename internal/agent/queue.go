@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"strings"
 	"sync"
 
 	"github.com/thumbops/agent/internal/protocol"
@@ -13,11 +14,15 @@ func targetKey(act protocol.Action) string {
 	switch {
 	case protocol.IsNodeAction(act.Type):
 		return "node/" + act.Params.Node
-	case act.Type == protocol.ActionRolloutRestart || act.Type == protocol.ActionScale:
-		return "deployment/" + act.Params.Namespace + "/" + act.Params.Deployment
-	default:
-		return "action/" + act.ActionID // unknown type: nothing to serialize against
+	case protocol.IsWorkloadAction(act.Type):
+		w, err := protocol.ResolveWorkload(act)
+		if err != nil {
+			return "action/" + act.ActionID // rejected without touching the cluster
+		}
+		// A Deployment and a StatefulSet may share a name: different objects.
+		return strings.ToLower(w.Kind) + "/" + w.Namespace + "/" + w.Name
 	}
+	return "action/" + act.ActionID // unknown type: nothing to serialize against
 }
 
 // targetQueues serializes the actions on each target in arrival order.

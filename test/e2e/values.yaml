@@ -12,3 +12,5 @@ heartbeatInterval: 5s
 statusInterval: 10s
 nodeSelector:
   thumbops-e2e: infra
+policy:
+  allowed_kinds: [Deployment, StatefulSet, DaemonSet]

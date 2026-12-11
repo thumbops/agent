@@ -17,7 +17,7 @@ import (
 
 type Server struct {
 	mu          sync.Mutex
-	deployments map[string]*kube.Deployment
+	workloads   map[string]*kube.Workload // "resource/ns/name", e.g. "statefulsets/db/pg"
 	nodes       map[string]*kube.Node
 	pods        map[string]*kube.Pod
 	namespaces  map[string]string // name → UID
@@ -32,7 +32,7 @@ type Server struct {
 
 func New() *Server {
 	s := &Server{
-		deployments: map[string]*kube.Deployment{},
+		workloads:   map[string]*kube.Workload{},
 		nodes:       map[string]*kube.Node{},
 		pods:        map[string]*kube.Pod{},
 		namespaces:  map[string]string{"kube-system": "b3b0c1c2-0000-4000-8000-000000000001"},
@@ -50,8 +50,8 @@ func New() *Server {
 	mux.HandleFunc("GET /api/v1/namespaces/{name}", s.getNamespace)
 	mux.HandleFunc("GET /api/v1/namespaces/{ns}/pods/{name}", s.getPod)
 	mux.HandleFunc("POST /api/v1/namespaces/{ns}/pods/{name}/eviction", s.evict)
-	mux.HandleFunc("GET /apis/apps/v1/namespaces/{ns}/deployments/{name}", s.getDeployment)
-	mux.HandleFunc("PATCH /apis/apps/v1/namespaces/{ns}/deployments/{name}", s.patchDeployment)
+	mux.HandleFunc("GET /apis/apps/v1/namespaces/{ns}/{resource}/{name}", s.getWorkload)
+	mux.HandleFunc("PATCH /apis/apps/v1/namespaces/{ns}/{resource}/{name}", s.patchWorkload)
 	mux.HandleFunc("POST /apis/authorization.k8s.io/v1/selfsubjectaccessreviews", s.accessReview)
 	s.srv = httptest.NewServer(mux)
 	return s
@@ -72,12 +72,30 @@ func (s *Server) Client() *kube.Client {
 // --- state setup ---
 
 func (s *Server) AddDeployment(ns, name string, replicas int32) {
+	s.addWorkload("deployments", ns, name, kube.WorkloadSpec{Replicas: &replicas})
+}
+
+// AddStatefulSet adds a StatefulSet; strategy is its updateStrategy type
+// (RollingUpdate or OnDelete).
+func (s *Server) AddStatefulSet(ns, name string, replicas int32, strategy string) {
+	s.addWorkload("statefulsets", ns, name, kube.WorkloadSpec{
+		Replicas: &replicas, UpdateStrategy: &kube.UpdateStrategy{Type: strategy},
+	})
+}
+
+// AddDaemonSet adds a DaemonSet; strategy is its updateStrategy type
+// (RollingUpdate or OnDelete).
+func (s *Server) AddDaemonSet(ns, name, strategy string) {
+	s.addWorkload("daemonsets", ns, name, kube.WorkloadSpec{UpdateStrategy: &kube.UpdateStrategy{Type: strategy}})
+}
+
+func (s *Server) addWorkload(resource, ns, name string, spec kube.WorkloadSpec) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r := replicas
-	s.deployments[ns+"/"+name] = &kube.Deployment{
+	spec.Template = &kube.PodTemplateSpec{}
+	s.workloads[resource+"/"+ns+"/"+name] = &kube.Workload{
 		Metadata: kube.ObjectMeta{Name: name, Namespace: ns, UID: "uid-" + name},
-		Spec:     kube.DeploymentSpec{Replicas: &r, Template: &kube.PodTemplateSpec{}},
+		Spec:     spec,
 	}
 }
 
@@ -127,10 +145,16 @@ func (s *Server) FailGetNode(name string, n int) {
 
 // --- state inspection ---
 
-func (s *Server) Deployment(ns, name string) kube.Deployment {
+func (s *Server) Deployment(ns, name string) kube.Workload {
+	return s.Workload("deployments", ns, name)
+}
+
+// Workload returns a Deployment, StatefulSet or DaemonSet by resource
+// ("deployments", "statefulsets", "daemonsets").
+func (s *Server) Workload(resource, ns, name string) kube.Workload {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return clone(*s.deployments[ns+"/"+name])
+	return clone(*s.workloads[resource+"/"+ns+"/"+name])
 }
 
 func (s *Server) Node(name string) kube.Node {
@@ -319,38 +343,53 @@ func (s *Server) evict(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"kind": "Status", "status": "Success"})
 }
 
-func (s *Server) getDeployment(w http.ResponseWriter, r *http.Request) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.allowed(w, "get", "apps", "deployments", "") {
-		return
-	}
-	d, ok := s.deployments[r.PathValue("ns")+"/"+r.PathValue("name")]
-	if !ok {
-		notFound(w, "deployments.apps "+r.PathValue("name"))
-		return
-	}
-	writeJSON(w, http.StatusOK, d)
+var workloadResources = map[string]string{
+	"deployments": "deployment", "statefulsets": "statefulset", "daemonsets": "daemonset",
 }
 
-func (s *Server) patchDeployment(w http.ResponseWriter, r *http.Request) {
+func (s *Server) getWorkload(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.allowed(w, "patch", "apps", "deployments", "") {
+	res := r.PathValue("resource")
+	if _, ok := workloadResources[res]; !ok {
+		notFound(w, "resource "+res)
+		return
+	}
+	if !s.allowed(w, "get", "apps", res, "") {
+		return
+	}
+	obj, ok := s.workloads[res+"/"+r.PathValue("ns")+"/"+r.PathValue("name")]
+	if !ok {
+		notFound(w, res+".apps "+r.PathValue("name"))
+		return
+	}
+	writeJSON(w, http.StatusOK, obj)
+}
+
+func (s *Server) patchWorkload(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res := r.PathValue("resource")
+	singular, ok := workloadResources[res]
+	if !ok {
+		notFound(w, "resource "+res)
+		return
+	}
+	if !s.allowed(w, "patch", "apps", res, "") {
 		return
 	}
 	key := r.PathValue("ns") + "/" + r.PathValue("name")
-	d, ok := s.deployments[key]
+	obj, ok := s.workloads[res+"/"+key]
 	if !ok {
-		notFound(w, "deployments.apps "+r.PathValue("name"))
+		notFound(w, res+".apps "+r.PathValue("name"))
 		return
 	}
-	var out kube.Deployment
-	if !applyPatch(w, r, d, &out) {
+	var out kube.Workload
+	if !applyPatch(w, r, obj, &out) {
 		return
 	}
-	s.deployments[key] = &out
-	s.patches = append(s.patches, "deployment/"+key)
+	s.workloads[res+"/"+key] = &out
+	s.patches = append(s.patches, singular+"/"+key)
 	writeJSON(w, http.StatusOK, out)
 }
 

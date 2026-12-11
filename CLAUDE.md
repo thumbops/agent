@@ -92,7 +92,10 @@ Each one is covered by tests; if a change makes them fail, stop and understand w
   `last-action-result` annotations must be written in the same merge patch
   that applies the change. If the ID is already there, resend the saved result.
 - **Policy default deny.** Without a policy file everything is rejected;
-  unknown fields in the policy are a startup error. Control plane nodes are
+  unknown fields in the policy are a startup error. Without `allowed_kinds`
+  only Deployments are allowed, so an upgrade never widens a policy. Workload
+  params that do not resolve (unknown kind, `scale` on a DaemonSet,
+  `deployment` with another kind) are `rejected` before any API call. Control plane nodes are
   protected unless `allow_control_plane_nodes`; a node that cannot be read
   for that check is not acted on (`failed` result), only a `404` is left to
   the executor.

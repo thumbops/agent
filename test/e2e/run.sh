@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test on kind: the agent installed with the Helm chart (real
-# RBAC) registers with the mock backend over mTLS, runs approved actions,
+# RBAC) registers with the mock backend over mTLS, runs approved actions
+# (on a Deployment, a StatefulSet and a DaemonSet),
 # rejects the ones outside the policy, renews its certificate, exposes health
 # probes and metrics, keeps its identity (in a Secret) across restarts,
 # survives helm upgrade, uninstall and reinstall with its identity, registers
@@ -165,6 +166,45 @@ kubectl rollout status deploy/web --timeout=120s
 
 run_action succeeded '{"type":"rollout-restart","params":{"namespace":"default","deployment":"web"}}'
 kubectl rollout status deploy/web --timeout=120s
+
+log "StatefulSet and DaemonSet"
+kubectl apply -f - <<'YAML'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: db, namespace: default }
+spec:
+  serviceName: db
+  replicas: 1
+  selector: { matchLabels: { app: db } }
+  template:
+    metadata: { labels: { app: db } }
+    spec:
+      containers: [{ name: pause, image: registry.k8s.io/pause:3.10 }]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: shipper, namespace: default }
+spec:
+  selector: { matchLabels: { app: shipper } }
+  template:
+    metadata: { labels: { app: shipper } }
+    spec:
+      containers: [{ name: pause, image: registry.k8s.io/pause:3.10 }]
+YAML
+kubectl rollout status statefulset/db --timeout=120s
+kubectl rollout status daemonset/shipper --timeout=120s
+run_action succeeded '{"type":"rollout-restart","params":{"namespace":"default","kind":"StatefulSet","name":"db"}}'
+[[ -n $(kubectl get statefulset db -o jsonpath='{.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}') ]]
+kubectl rollout status statefulset/db --timeout=120s
+run_action succeeded '{"type":"scale","params":{"namespace":"default","kind":"StatefulSet","name":"db","replicas":2}}'
+[[ $(kubectl get statefulset db -o jsonpath='{.spec.replicas}') == 2 ]]
+kubectl rollout status statefulset/db --timeout=120s
+run_action succeeded '{"type":"rollout-restart","params":{"namespace":"default","kind":"DaemonSet","name":"shipper"}}'
+[[ -n $(kubectl get daemonset shipper -o jsonpath='{.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}') ]]
+kubectl rollout status daemonset/shipper --timeout=120s
+run_action rejected '{"type":"scale","params":{"namespace":"default","kind":"DaemonSet","name":"shipper","replicas":2}}'
+kubectl delete statefulset db
+kubectl delete daemonset shipper
 
 run_action succeeded "{\"type\":\"cordon\",\"params\":{\"node\":\"$workload_node\"}}"
 [[ $(kubectl get node "$workload_node" -o jsonpath='{.spec.unschedulable}') == true ]]

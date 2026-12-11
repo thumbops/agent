@@ -20,25 +20,27 @@ type OwnerReference struct {
 	Controller *bool  `json:"controller,omitempty"`
 }
 
-type Deployment struct {
-	Metadata ObjectMeta       `json:"metadata"`
-	Spec     DeploymentSpec   `json:"spec"`
-	Status   DeploymentStatus `json:"status"`
+// Workload is a Deployment, StatefulSet or DaemonSet: the fields the
+// actions need have the same shape in the three kinds.
+type Workload struct {
+	Metadata ObjectMeta   `json:"metadata"`
+	Spec     WorkloadSpec `json:"spec"`
 }
 
-type DeploymentSpec struct {
-	Replicas *int32           `json:"replicas,omitempty"`
+type WorkloadSpec struct {
+	Replicas *int32           `json:"replicas,omitempty"` // not in DaemonSets
 	Template *PodTemplateSpec `json:"template,omitempty"`
+	// UpdateStrategy is set in StatefulSets and DaemonSets only
+	// (Deployments call it "strategy").
+	UpdateStrategy *UpdateStrategy `json:"updateStrategy,omitempty"`
 }
 
 type PodTemplateSpec struct {
 	Metadata ObjectMeta `json:"metadata"`
 }
 
-type DeploymentStatus struct {
-	Replicas          int32 `json:"replicas,omitempty"`
-	ReadyReplicas     int32 `json:"readyReplicas,omitempty"`
-	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
+type UpdateStrategy struct {
+	Type string `json:"type,omitempty"` // RollingUpdate or OnDelete
 }
 
 type Node struct {

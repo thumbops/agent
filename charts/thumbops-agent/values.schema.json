@@ -48,6 +48,10 @@
           "type": "array",
           "items": { "type": "string", "enum": ["rollout-restart", "scale", "cordon", "uncordon", "drain"] }
         },
+        "allowed_kinds": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["Deployment", "StatefulSet", "DaemonSet"] }
+        },
         "allowed_namespaces": { "type": "array", "items": { "type": "string" } },
         "denied_namespaces": { "type": "array", "items": { "type": "string" } },
         "max_replicas": { "type": "integer", "minimum": 0 },

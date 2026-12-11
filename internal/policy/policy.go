@@ -18,6 +18,7 @@ import (
 // Without a file, the empty policy rejects every action.
 type Policy struct {
 	AllowedActions          []string     `json:"allowed_actions"`
+	AllowedKinds            []string     `json:"allowed_kinds,omitempty"`      // workload kinds; empty = Deployment only
 	AllowedNamespaces       []string     `json:"allowed_namespaces,omitempty"` // empty = all except the denied ones
 	DeniedNamespaces        []string     `json:"denied_namespaces,omitempty"`
 	MaxReplicas             int          `json:"max_replicas,omitempty"` // 0 = no limit
@@ -64,6 +65,11 @@ func Load(path string) (*Policy, error) {
 			return nil, fmt.Errorf("invalid local policy: unknown action type %q", a)
 		}
 	}
+	for _, k := range p.AllowedKinds {
+		if !slices.Contains(protocol.WorkloadKinds, k) {
+			return nil, fmt.Errorf("invalid local policy: unknown workload kind %q", k)
+		}
+	}
 	if p.MaxReplicas < 0 {
 		return nil, errors.New("invalid local policy: negative max_replicas")
 	}
@@ -84,10 +90,14 @@ func (p *Policy) Check(a protocol.Action) error {
 		}
 		return nil
 	}
-	ns := a.Params.Namespace
-	if ns == "" || a.Params.Deployment == "" {
-		return reject("namespace and deployment parameters are required")
+	w, err := protocol.ResolveWorkload(a)
+	if err != nil {
+		return reject("%s", err.Error())
 	}
+	if !slices.Contains(p.allowedKinds(), w.Kind) {
+		return reject("workload kind %s is not allowed by the local policy (allowed_kinds)", w.Kind)
+	}
+	ns := w.Namespace
 	if slices.Contains(p.DeniedNamespaces, ns) {
 		return reject("namespace %q is denied by the local policy", ns)
 	}
@@ -103,6 +113,15 @@ func (p *Policy) Check(a protocol.Action) error {
 		}
 	}
 	return nil
+}
+
+// allowedKinds defaults to Deployments only, the only kind before
+// allowed_kinds existed: upgrading the agent does not widen the policy.
+func (p *Policy) allowedKinds() []string {
+	if len(p.AllowedKinds) == 0 {
+		return []string{protocol.KindDeployment}
+	}
+	return p.AllowedKinds
 }
 
 var controlPlaneLabels = []string{"node-role.kubernetes.io/control-plane", "node-role.kubernetes.io/master"}

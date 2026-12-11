@@ -32,6 +32,9 @@ identity:
 # namespace is always added to denied_namespaces.
 policy:
   allowed_actions: [rollout-restart, scale, cordon, uncordon, drain]
+  # Workloads rollout-restart and scale may act on: Deployment, StatefulSet,
+  # DaemonSet (restart only). Empty or missing = Deployment only.
+  allowed_kinds: [Deployment]
   denied_namespaces: [kube-system]
   max_replicas: 20
   allow_delete_emptydir_data: false

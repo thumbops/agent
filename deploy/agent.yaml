@@ -87,6 +87,9 @@ data:
         "uncordon",
         "drain"
       ],
+      "allowed_kinds": [
+        "Deployment"
+      ],
       "denied_namespaces": [
         "kube-system",
         "thumbops"
@@ -134,9 +137,10 @@ metadata:
     app.kubernetes.io/version: "0.1.0"
     app.kubernetes.io/managed-by: Helm
 rules:
-  # rollout-restart and scale
+  # rollout-restart and scale (DaemonSets: restart only); the local
+  # policy's allowed_kinds decides which kinds are actually acted on
   - apiGroups: ["apps"]
-    resources: ["deployments"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "patch"]
   # cordon, uncordon, drain
   - apiGroups: [""]
@@ -304,7 +308,7 @@ spec:
         app.kubernetes.io/instance: thumbops-agent
       annotations:
         # The agent reads the policy at startup: restart it when it changes.
-        checksum/policy: 1493ecf5910c2e25406401f225fbd31d88b5fe1f1ccd48b1183d175b4ce4ddbd
+        checksum/policy: 9c6c24de4b9a4849a48d82ad4e13d041c3780bb1a705f51a5516b9efbb995ab4
         # It also reads the bootstrap token and the backend CA only at startup.
         # With existingSecret Helm cannot see the token: rotate it and restart by hand.
         checksum/bootstrap: e3e4c05ae93930ff23e2502efaf0a654327f67995b9267d00be61f1c837afee0

@@ -2,7 +2,12 @@
 // (see protocol/protocol.md in the thumbops/spec repository).
 package protocol
 
-import "time"
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
 
 // Action types allowed by protocol v1.
 const (
@@ -16,9 +21,78 @@ const (
 // ActionTypes lists all known action types.
 var ActionTypes = []string{ActionRolloutRestart, ActionScale, ActionCordon, ActionUncordon, ActionDrain}
 
-// IsNodeAction reports whether the action targets a node instead of a deployment.
+// IsNodeAction reports whether the action targets a node instead of a workload.
 func IsNodeAction(t string) bool {
 	return t == ActionCordon || t == ActionUncordon || t == ActionDrain
+}
+
+// IsWorkloadAction reports whether the action targets a workload
+// (Deployment, StatefulSet or DaemonSet).
+func IsWorkloadAction(t string) bool {
+	return t == ActionRolloutRestart || t == ActionScale
+}
+
+// Workload kinds for rollout-restart and scale.
+const (
+	KindDeployment  = "Deployment"
+	KindStatefulSet = "StatefulSet"
+	KindDaemonSet   = "DaemonSet"
+)
+
+// WorkloadKinds lists all known workload kinds.
+var WorkloadKinds = []string{KindDeployment, KindStatefulSet, KindDaemonSet}
+
+// WorkloadKindsFor lists the kinds an action type can act on: a DaemonSet
+// runs one pod per eligible node and has no replica count to scale.
+func WorkloadKindsFor(t string) []string {
+	switch t {
+	case ActionRolloutRestart:
+		return WorkloadKinds
+	case ActionScale:
+		return []string{KindDeployment, KindStatefulSet}
+	}
+	return nil
+}
+
+// Workload is the target of a rollout-restart or scale.
+type Workload struct {
+	Kind, Namespace, Name string
+}
+
+// String names the workload in messages, e.g. "statefulset payments/db".
+func (w Workload) String() string {
+	return strings.ToLower(w.Kind) + " " + w.Namespace + "/" + w.Name
+}
+
+// ResolveWorkload reads the target of a workload action from its params:
+// kind (Deployment when missing) and name, or the older deployment field,
+// valid only for a Deployment. The error explains why the params are not
+// acceptable; the action must then be rejected.
+func ResolveWorkload(a Action) (Workload, error) {
+	p := a.Params
+	w := Workload{Kind: p.Kind, Namespace: p.Namespace, Name: p.Name}
+	if w.Kind == "" {
+		w.Kind = KindDeployment
+	}
+	if !slices.Contains(WorkloadKinds, w.Kind) {
+		return w, fmt.Errorf("unknown workload kind %q", p.Kind)
+	}
+	if !slices.Contains(WorkloadKindsFor(a.Type), w.Kind) {
+		return w, fmt.Errorf("action %q does not apply to a %s", a.Type, w.Kind)
+	}
+	if p.Deployment != "" {
+		if w.Kind != KindDeployment {
+			return w, fmt.Errorf("the deployment parameter names a Deployment, but kind is %s", w.Kind)
+		}
+		if w.Name != "" && w.Name != p.Deployment {
+			return w, fmt.Errorf("the name (%q) and deployment (%q) parameters differ", w.Name, p.Deployment)
+		}
+		w.Name = p.Deployment
+	}
+	if w.Namespace == "" || w.Name == "" {
+		return w, fmt.Errorf("namespace and name parameters are required")
+	}
+	return w, nil
 }
 
 // Possible outcomes of an action.
@@ -61,7 +135,11 @@ type HeartbeatRequest struct {
 	KubernetesVersion string          `json:"kubernetes_version"`
 	Nodes             NodeCount       `json:"nodes"`
 	Permissions       map[string]bool `json:"permissions"`
-	LastActionID      string          `json:"last_action_id,omitempty"`
+	// WorkloadPermissions is, for rollout-restart and scale, the RBAC
+	// permission per workload kind. Sending it also tells the backend that
+	// the agent understands the kind and name params.
+	WorkloadPermissions map[string]map[string]bool `json:"workload_permissions,omitempty"`
+	LastActionID        string                     `json:"last_action_id,omitempty"`
 }
 
 type PollConfig struct {
@@ -78,7 +156,12 @@ type HeartbeatResponse struct {
 // Params holds the parameters already resolved by the backend from the runbook
 // and the user's choices in the app.
 type Params struct {
-	Namespace          string `json:"namespace,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	// Kind and Name name the workload of rollout-restart and scale; Kind
+	// is Deployment when empty. Deployment is the older form of Name, valid
+	// only for a Deployment: see ResolveWorkload.
+	Kind               string `json:"kind,omitempty"`
+	Name               string `json:"name,omitempty"`
 	Deployment         string `json:"deployment,omitempty"`
 	Node               string `json:"node,omitempty"`
 	Replicas           *int   `json:"replicas,omitempty"`
