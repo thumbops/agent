@@ -822,3 +822,182 @@ func TestResultIsNotRetriedOn401(t *testing.T) {
 		t.Fatal("sendResult must give up on 401")
 	}
 }
+
+// handle runs one action synchronously, as the poll loop does in a goroutine.
+func (a *Agent) handle(ctx context.Context, act protocol.Action) {
+	log := a.log.With("action_id", act.ActionID, "type", act.Type)
+	if !a.claim(ctx, act, log) {
+		return
+	}
+	ready, leave := a.targets.enter(targetKey(act))
+	defer leave()
+	a.run(ctx, act, log, ready, false)
+}
+
+// blockedDrain enqueues a drain of worker-1 that a PodDisruptionBudget keeps
+// running for timeout, and waits until it has started.
+func blockedDrain(t *testing.T, e *env, id string, timeout int) {
+	t.Helper()
+	e.fk.AddPod(podOn("payments", "db-0", "worker-1"))
+	e.fk.BlockEviction("payments", "db-0", -1)
+	e.mb.Enqueue(protocol.Action{ActionID: id, Type: protocol.ActionDrain, Params: protocol.Params{Node: "worker-1", TimeoutSeconds: timeout}})
+	waitUntil(t, func() bool { _, n := e.mb.Progress(id); return n >= 1 })
+}
+
+func fastProgress(c *Config) {
+	c.ProgressMinGap = time.Millisecond
+	c.ProgressMaxGap = 50 * time.Millisecond
+}
+
+func TestScaleRunsWhileADrainIsBlocked(t *testing.T) {
+	e := newEnv(t, nil, fastProgress)
+	stop := e.run(t)
+	blockedDrain(t, e, "d1", 30)
+
+	e.mb.Enqueue(protocol.Action{ActionID: "s1", Type: protocol.ActionScale,
+		Params: protocol.Params{Namespace: "payments", Deployment: "payments-api", Replicas: intp(5)}})
+	res, ok := e.mb.WaitResult("s1", 5*time.Second)
+	if !ok || res.Status != protocol.StatusSucceeded {
+		t.Fatalf("the scale must finish while the drain runs: %+v %v", res, ok)
+	}
+	if _, ok := e.mb.Result("d1"); ok {
+		t.Fatal("the drain must still be running")
+	}
+
+	// Shutdown waits for the drain to reach its stop point: the annotation
+	// stays for the resume and no more evictions happen afterwards.
+	if err := stop(); err != nil {
+		t.Fatal(err)
+	}
+	if !annotated(e) {
+		t.Fatal("the in-progress annotation must be kept for the resume")
+	}
+	evictions := len(e.fk.Evictions())
+	time.Sleep(50 * time.Millisecond)
+	if n := len(e.fk.Evictions()); n != evictions {
+		t.Fatalf("the drain kept running after Run returned: %d then %d evictions", evictions, n)
+	}
+}
+
+func TestActionsOnTheSameTargetRunOneAfterTheOther(t *testing.T) {
+	e := newEnv(t, nil, fastProgress)
+	stop := e.run(t)
+	defer stop()
+	blockedDrain(t, e, "d1", 1) // times out after a second, leaving the node cordoned
+
+	e.mb.Enqueue(protocol.Action{ActionID: "u1", Type: protocol.ActionUncordon, Params: protocol.Params{Node: "worker-1"}})
+	waitUntil(t, func() bool { _, n := e.mb.Progress("u1"); return n >= 1 })
+	if p, _ := e.mb.Progress("u1"); !strings.Contains(p.Message, "same target") {
+		t.Fatalf("the queued action must say why it waits: %q", p.Message)
+	}
+	if _, ok := e.mb.Result("u1"); ok {
+		t.Fatal("the uncordon must wait for the drain of the same node")
+	}
+
+	drain, ok := e.mb.WaitResult("d1", 5*time.Second)
+	if !ok {
+		t.Fatal("no drain result")
+	}
+	uncordon, ok := e.mb.WaitResult("u1", 5*time.Second)
+	if !ok || uncordon.Status != protocol.StatusSucceeded {
+		t.Fatalf("uncordon result: %+v %v", uncordon, ok)
+	}
+	if uncordon.StartedAt.Before(drain.FinishedAt) {
+		t.Fatalf("the uncordon started at %s, before the drain finished at %s", uncordon.StartedAt, drain.FinishedAt)
+	}
+	if e.fk.Node("worker-1").Spec.Unschedulable {
+		t.Fatal("the uncordon ran last: the node must be schedulable")
+	}
+}
+
+func TestConcurrencyLimit(t *testing.T) {
+	e := newEnv(t, nil, fastProgress, func(c *Config) { c.MaxConcurrentActions = 1 })
+	stop := e.run(t)
+	defer stop()
+	blockedDrain(t, e, "d1", 1)
+
+	e.mb.Enqueue(protocol.Action{ActionID: "s1", Type: protocol.ActionScale,
+		Params: protocol.Params{Namespace: "payments", Deployment: "payments-api", Replicas: intp(5)}})
+	waitUntil(t, func() bool { _, n := e.mb.Progress("s1"); return n >= 1 })
+	if p, _ := e.mb.Progress("s1"); !strings.Contains(p.Message, "free slot") {
+		t.Fatalf("the queued action must say why it waits: %q", p.Message)
+	}
+	drain, ok := e.mb.WaitResult("d1", 5*time.Second)
+	if !ok {
+		t.Fatal("no drain result")
+	}
+	scale, ok := e.mb.WaitResult("s1", 5*time.Second)
+	if !ok || scale.Status != protocol.StatusSucceeded {
+		t.Fatalf("scale result: %+v %v", scale, ok)
+	}
+	if scale.StartedAt.Before(drain.FinishedAt) {
+		t.Fatal("with one slot the scale must start after the drain")
+	}
+}
+
+// A queued action is stopped by the backend while it waits: it never runs.
+func TestQueuedActionCancelledByTheBackendDoesNotRun(t *testing.T) {
+	e := newEnv(t, nil, fastProgress)
+	stop := e.run(t)
+	defer stop()
+	blockedDrain(t, e, "d1", 1)
+
+	e.mb.Enqueue(protocol.Action{ActionID: "c1", Type: protocol.ActionCordon, Params: protocol.Params{Node: "worker-1"}})
+	waitUntil(t, func() bool { _, n := e.mb.Progress("c1"); return n >= 1 })
+	e.mb.Cancel("c1")
+	if _, ok := e.mb.WaitResult("d1", 5*time.Second); !ok {
+		t.Fatal("no drain result")
+	}
+	time.Sleep(100 * time.Millisecond)
+	if _, ok := e.mb.Result("c1"); ok {
+		t.Fatal("a cancelled queued action must not run")
+	}
+	for _, p := range e.fk.Patches() {
+		if strings.Contains(p, `"c1"`) {
+			t.Fatalf("the cancelled action patched the node: %s", p)
+		}
+	}
+}
+
+// A 401 seen by one action stops the whole agent, and the other running
+// actions with it.
+func TestUnauthorizedProgressStopsTheAgent(t *testing.T) {
+	e := newEnv(t, nil, fastProgress)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- e.agent.Run(ctx) }()
+	blockedDrain(t, e, "d1", 30)
+
+	e.mb.SetProgressStatus(http.StatusUnauthorized)
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrUnauthorized) {
+			t.Fatalf("Run returned %v, want ErrUnauthorized", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a 401 on progress must stop the agent")
+	}
+	if !annotated(e) {
+		t.Fatal("the in-progress annotation must be kept for the resume")
+	}
+}
+
+func TestResumedDrainDoesNotDelayThePoll(t *testing.T) {
+	e := newEnv(t, nil, fastProgress)
+	e.fk.AddPod(podOn("payments", "db-0", "worker-1"))
+	e.fk.BlockEviction("payments", "db-0", -1)
+	interruptDrain(e, true)
+	e.mb.EnqueueClaimed(protocol.Action{ActionID: "d1", Type: protocol.ActionDrain, Params: protocol.Params{Node: "worker-1", TimeoutSeconds: 30}})
+	e.mb.Enqueue(protocol.Action{ActionID: "s1", Type: protocol.ActionScale,
+		Params: protocol.Params{Namespace: "payments", Deployment: "payments-api", Replicas: intp(5)}})
+
+	stop := e.run(t)
+	defer stop()
+	if res, ok := e.mb.WaitResult("s1", 5*time.Second); !ok || res.Status != protocol.StatusSucceeded {
+		t.Fatalf("the scale must run while the resumed drain is blocked: %+v %v", res, ok)
+	}
+	if _, ok := e.mb.Result("d1"); ok {
+		t.Fatal("the resumed drain must still be running")
+	}
+}

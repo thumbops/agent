@@ -79,6 +79,13 @@ Each one is covered by tests; if a change makes them fail, stop and understand w
 
 - **Claim before running.** An action runs only after a successful claim
   (`200`); `409`/`410` = discard. Expired actions are not even claimed.
+- **Concurrent actions, one at a time per target.** The poll loop claims
+  each action and runs it in its own goroutine, so a long drain does not hold
+  back the others. Actions on the same node or deployment run one after the
+  other in arrival order (`targetKey`), at most `MaxConcurrentActions` run at
+  once (default 4), and a queued action sends progress so its claim lease
+  does not expire. A `401` seen by any action stops the whole agent; `Run`
+  waits for the running actions before returning.
 - **Deadlines use the backend clock.** The agent corrects clock skew with the
   heartbeat's `server_time`.
 - **Idempotency in the same patch.** The `last-action-id` and

@@ -98,7 +98,7 @@ authentication:
 | `heartbeat_only` | | 1 after a `426`: upgrade the agent |
 | `actions_total` | `type`, `outcome` | `succeeded`, `failed`, `rejected`, `expired`, `discarded` (`discarded` also counts actions the backend stopped with `409`/`410` on progress) |
 | `action_duration_seconds` | `type` | Execution time (histogram) |
-| `action_in_progress` | | 1 while an action runs |
+| `action_in_progress` | | Actions running now (an action waiting for its target or a free slot is not counted) |
 | `certificate_expiry_timestamp_seconds` | | Expiry of the certificate in use |
 | `certificate_renewals_total` | `result` | `success` or `error` |
 | `status_ready` | | 0 until the status informers sync (e.g. missing RBAC) or with `--status=false` |

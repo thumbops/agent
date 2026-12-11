@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
@@ -81,7 +82,7 @@ func (r *progressReporter) report(p protocol.Progress) {
 	case backend.Unauthorized(err):
 		r.disabled = true
 		r.log.Error("the backend rejects the agent certificate: stopping the action", "err", err)
-		r.cancel(errUnauthorized)
+		r.cancel(fmt.Errorf("%w: %v", errUnauthorized, err))
 	case code == http.StatusConflict || code == http.StatusGone:
 		r.disabled = true
 		r.log.Warn("the backend no longer tracks the action: stopping it", "code", code)
