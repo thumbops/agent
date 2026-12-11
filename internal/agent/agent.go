@@ -42,6 +42,9 @@ type Config struct {
 	// Progress throttling (defaults 5s and 30s).
 	ProgressMinGap time.Duration
 	ProgressMaxGap time.Duration
+	// MaxConcurrentActions limits the actions running at the same time
+	// (default 4). Actions on the same target always run one at a time.
+	MaxConcurrentActions int
 }
 
 // StatusSource builds the cluster status summary; ok is false while it is
@@ -63,8 +66,14 @@ type Agent struct {
 	poll          protocol.PollConfig
 	lastActionID  string
 	heartbeatOnly bool
+	cancelRun     context.CancelFunc // stops Run; nil outside Run
 
 	statusNow chan struct{} // status_requested from the backend
+	fatal     chan error    // the error Run returns after stop
+
+	targets *targetQueues  // one action at a time per target
+	slots   chan struct{}  // MaxConcurrentActions tokens
+	running sync.WaitGroup // action goroutines, waited for by Run
 }
 
 // ErrUnauthorized means the backend no longer accepts the certificate
@@ -104,18 +113,55 @@ func New(cfg Config, b *backend.Client, k *kube.Client, exec *actions.Executor, 
 	if cfg.ProgressMaxGap == 0 {
 		cfg.ProgressMaxGap = 30 * time.Second
 	}
+	if cfg.MaxConcurrentActions <= 0 {
+		cfg.MaxConcurrentActions = 4
+	}
 	return &Agent{
 		cfg: cfg, backend: b, kube: k, exec: exec, policy: pol, log: cfg.Logger,
 		poll:      protocol.PollConfig{WaitSeconds: 20},
 		statusNow: make(chan struct{}, 1),
+		fatal:     make(chan error, 1),
+		targets:   newTargetQueues(),
+		slots:     newSlots(cfg.MaxConcurrentActions),
+	}
+}
+
+// stop makes Run return err: the first error wins.
+func (a *Agent) stop(err error) {
+	select {
+	case a.fatal <- err:
+	default: // another goroutine already reported a fatal error
+	}
+	a.mu.Lock()
+	cancel := a.cancelRun
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// stopped is what Run returns once its context is done: the fatal error, if
+// any, or nil for a shutdown.
+func (a *Agent) stopped() error {
+	select {
+	case err := <-a.fatal:
+		return err
+	default:
+		return nil
 	}
 }
 
 // Run blocks until the context is canceled. It returns an error only if
-// the agent can no longer work (ErrUnauthorized).
+// the agent can no longer work (ErrUnauthorized). Before returning it waits
+// for the running actions to reach their stop points (an interrupted drain
+// keeps its annotation and is resumed at the next start).
 func (a *Agent) Run(ctx context.Context) error {
+	defer a.running.Wait() // runs after cancel
 	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()           // also stops the heartbeat goroutine
+	defer cancel() // also stops the heartbeat goroutine and the actions
+	a.mu.Lock()
+	a.cancelRun = cancel
+	a.mu.Unlock()
 	a.cfg.Health.MarkReady() // startup is complete: policy and identity are loaded
 
 	if err := a.heartbeat(ctx); err != nil {
@@ -125,15 +171,8 @@ func (a *Agent) Run(ctx context.Context) error {
 		a.log.Warn("first heartbeat failed", "err", err)
 	}
 
-	fatal := make(chan error, 1)
-	stop := func(err error) {
-		select {
-		case fatal <- err:
-		default: // another goroutine already reported a fatal error
-		}
-	}
 	if a.cfg.Status != nil {
-		go a.statusLoop(ctx, stop)
+		go a.statusLoop(ctx, a.stop)
 	}
 	go func() {
 		t := time.NewTicker(a.cfg.HeartbeatInterval)
@@ -145,7 +184,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			case <-t.C:
 				if err := a.heartbeat(ctx); err != nil {
 					if backend.Unauthorized(err) {
-						stop(unauthorized(err))
+						a.stop(unauthorized(err))
 						return
 					}
 					if ctx.Err() == nil {
@@ -160,12 +199,8 @@ func (a *Agent) Run(ctx context.Context) error {
 
 	backoff := a.cfg.InitialBackoff
 	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-fatal:
-			return err
-		default:
+		if ctx.Err() != nil {
+			return a.stopped()
 		}
 
 		if a.isHeartbeatOnly() {
@@ -177,7 +212,7 @@ func (a *Agent) Run(ctx context.Context) error {
 		resp, err := a.backend.PollActions(ctx, pc.WaitSeconds)
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil
+				return a.stopped()
 			}
 			if backend.Unauthorized(err) {
 				return unauthorized(err)
@@ -202,7 +237,7 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		}
 		for _, act := range resp.Actions {
-			a.handle(ctx, act)
+			a.dispatch(ctx, act)
 		}
 		if len(resp.Actions) == 0 && pc.IntervalSeconds > 0 {
 			sleep(ctx, time.Duration(pc.IntervalSeconds)*time.Second)
@@ -252,38 +287,99 @@ func (a *Agent) statusLoop(ctx context.Context, stop func(error)) {
 	}
 }
 
-func (a *Agent) handle(ctx context.Context, act protocol.Action) {
+// dispatch claims an action and runs it in its own goroutine, so that a long
+// drain does not hold back the other actions. The claim stays here, in the
+// poll loop: an action not yet claimed would be offered again by the next
+// poll.
+func (a *Agent) dispatch(ctx context.Context, act protocol.Action) {
 	log := a.log.With("action_id", act.ActionID, "type", act.Type)
+	if a.claim(ctx, act, log) {
+		a.start(ctx, act, log, false)
+	}
+}
 
+// start queues the action on its target and runs it in a goroutine that Run
+// waits for. The turn is taken here, in arrival order.
+func (a *Agent) start(ctx context.Context, act protocol.Action, log *slog.Logger, resumed bool) {
+	ready, leave := a.targets.enter(targetKey(act))
+	a.running.Add(1)
+	go func() {
+		defer a.running.Done()
+		defer leave()
+		a.run(ctx, act, log, ready, resumed)
+	}()
+}
+
+// claim returns true when the backend gave the action to this agent: only
+// then may it run. Expired actions are not even claimed.
+func (a *Agent) claim(ctx context.Context, act protocol.Action, log *slog.Logger) bool {
 	if !act.ExpiresAt.IsZero() && a.serverNow().After(act.ExpiresAt) {
 		log.Warn("action expired, discarded without running it", "expires_at", act.ExpiresAt)
 		a.cfg.Metrics.ActionOutcome(act.Type, metrics.OutcomeExpired)
+		return false
+	}
+	err := a.backend.Claim(ctx, act.ActionID)
+	if err == nil {
+		return true
+	}
+	switch code := backend.Code(err); {
+	case backend.Unauthorized(err):
+		log.Error("claim refused: the backend rejects the agent certificate", "err", err)
+		a.stop(unauthorized(err))
+	case code == http.StatusConflict:
+		log.Info("action already claimed, discarded")
+		a.cfg.Metrics.ActionOutcome(act.Type, metrics.OutcomeDiscarded)
+	case code == http.StatusGone:
+		log.Info("action expired or canceled, discarded")
+		a.cfg.Metrics.ActionOutcome(act.Type, metrics.OutcomeDiscarded)
+	default:
+		log.Error("claim failed: the action will be offered again", "err", err)
+	}
+	return false
+}
+
+// run runs a claimed action (or a resumed drain) once its turn on the target
+// has come (ready) and an execution slot is free, then sends the result.
+// While it waits it sends progress, which renews the claim lease and lets
+// the backend stop it with 409/410.
+func (a *Agent) run(ctx context.Context, act protocol.Action, log *slog.Logger, ready <-chan struct{}, resumed bool) {
+	actx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	rep := newProgressReporter(actx, a.backend, act.ActionID, cancel, a.serverNow, log, a.cfg.ProgressMinGap, a.cfg.ProgressMaxGap)
+	rep.requireFirstAck = resumed
+
+	if !a.wait(actx, ready, rep, log, "waiting for another action on the same target to finish") {
+		a.interrupted(ctx, actx, act, log)
 		return
 	}
-	if err := a.backend.Claim(ctx, act.ActionID); err != nil {
-		switch backend.Code(err) {
-		case http.StatusConflict:
-			log.Info("action already claimed, discarded")
-			a.cfg.Metrics.ActionOutcome(act.Type, metrics.OutcomeDiscarded)
-		case http.StatusGone:
-			log.Info("action expired or canceled, discarded")
-			a.cfg.Metrics.ActionOutcome(act.Type, metrics.OutcomeDiscarded)
-		default:
-			log.Error("claim failed: the action will be offered again", "err", err)
-		}
+	if !a.wait(actx, a.slots, rep, log, "waiting for a free slot: the agent is running the maximum number of actions") {
+		a.interrupted(ctx, actx, act, log)
 		return
 	}
+	defer func() { a.slots <- struct{}{} }()
 
 	var res protocol.Result
-	if err := a.checkPolicy(ctx, act); isViolation(err) {
-		log.Warn("action rejected by the local policy", "reason", err)
+	if err := a.checkPolicy(actx, act); isViolation(err) {
+		if resumed {
+			log.Warn("interrupted drain rejected by the local policy", "node", act.Params.Node, "reason", err)
+			if aerr := a.exec.AbandonDrain(actx, act.Params.Node); aerr != nil {
+				log.Error("cannot remove the drain-in-progress annotation", "node", act.Params.Node, "err", aerr)
+			}
+		} else {
+			log.Warn("action rejected by the local policy", "reason", err)
+		}
 		res = a.rejected(act, err)
 	} else if err != nil {
+		// Not a rejection: a resumed drain keeps its annotation and the
+		// node is left as it is.
 		log.Error("action not run: the local policy could not be checked", "err", err)
 		res = a.unchecked(act, err)
 	} else {
+		if resumed {
+			log.Info("resuming an interrupted drain", "node", act.Params.Node)
+		}
 		var send bool
-		if res, send = a.execute(ctx, act, log, false); !send {
+		if res, send = a.execute(ctx, actx, act, log, rep); !send {
 			return
 		}
 	}
@@ -292,6 +388,30 @@ func (a *Agent) handle(ctx context.Context, act protocol.Action) {
 	a.mu.Lock()
 	a.lastActionID = act.ActionID
 	a.mu.Unlock()
+}
+
+// wait takes from ch (a turn that has come, or a free slot). While it waits
+// it reports progress at least every ProgressMaxGap, so that the claim lease
+// does not expire. It returns false if the action is stopped first.
+func (a *Agent) wait(actx context.Context, ch <-chan struct{}, rep *progressReporter, log *slog.Logger, msg string) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+	}
+	log.Info("action queued: " + msg)
+	t := time.NewTicker(a.cfg.ProgressMaxGap)
+	defer t.Stop()
+	for {
+		rep.report(protocol.Progress{UpdatedAt: a.serverNow(), Message: msg})
+		select {
+		case <-ch:
+			return true
+		case <-actx.Done():
+			return false
+		case <-t.C:
+		}
+	}
 }
 
 // rejected builds the result of an action the local policy rejects and
@@ -316,33 +436,16 @@ func isViolation(err error) bool {
 	return errors.As(err, &v)
 }
 
-// execute runs an action with a progress reporter. send is false when no
-// result must be sent: the backend stopped tracking the action (409/410 on
-// progress, or a resumed drain it did not confirm), the backend rejects the
-// agent certificate, or the agent is shutting down. resumed marks a drain
-// resumed after a restart: its first progress must be accepted.
-func (a *Agent) execute(ctx context.Context, act protocol.Action, log *slog.Logger, resumed bool) (res protocol.Result, send bool) {
-	actx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	rep := newProgressReporter(actx, a.backend, act.ActionID, cancel, a.serverNow, log, a.cfg.ProgressMinGap, a.cfg.ProgressMaxGap)
-	rep.requireFirstAck = resumed
+// execute runs an action with its progress reporter. send is false when no
+// result must be sent: the action was interrupted (see interrupted).
+func (a *Agent) execute(ctx, actx context.Context, act protocol.Action, log *slog.Logger, rep *progressReporter) (res protocol.Result, send bool) {
 	log.Info("running action", "params", act.Params, "requested_by", act.RequestedBy)
-	a.cfg.Metrics.ActionRunning(true)
+	a.cfg.Metrics.ActionStarted()
 	start := time.Now()
 	res = a.exec.Execute(actx, act, rep.report)
 	a.cfg.Metrics.ObserveActionDuration(act.Type, time.Since(start))
-	a.cfg.Metrics.ActionRunning(false)
-	cause := context.Cause(actx)
-	switch {
-	case errors.Is(cause, actions.ErrActionGone):
-		a.cfg.Metrics.ActionOutcome(act.Type, metrics.OutcomeDiscarded)
-		log.Warn("action stopped: the backend no longer tracks it, no result sent")
-		return res, false
-	case errors.Is(cause, errUnauthorized):
-		log.Error("action interrupted: the backend rejects the agent certificate")
-		return res, false
-	case ctx.Err() != nil:
-		log.Info("action interrupted by shutdown; it will be resumed")
+	a.cfg.Metrics.ActionFinished()
+	if a.interrupted(ctx, actx, act, log) {
 		return res, false
 	}
 	a.cfg.Metrics.ActionOutcome(act.Type, res.Status)
@@ -350,10 +453,32 @@ func (a *Agent) execute(ctx context.Context, act protocol.Action, log *slog.Logg
 	return res, true
 }
 
+// interrupted reports whether the action was stopped before it finished, in
+// which case no result is sent: the backend stopped tracking it (409/410 on
+// progress, or a resumed drain it did not confirm), the backend rejects the
+// agent certificate (the whole agent stops), or the agent is shutting down.
+func (a *Agent) interrupted(ctx, actx context.Context, act protocol.Action, log *slog.Logger) bool {
+	cause := context.Cause(actx)
+	switch {
+	case errors.Is(cause, actions.ErrActionGone):
+		a.cfg.Metrics.ActionOutcome(act.Type, metrics.OutcomeDiscarded)
+		log.Warn("action stopped: the backend no longer tracks it, no result sent")
+	case errors.Is(cause, errUnauthorized):
+		log.Error("action interrupted: the backend rejects the agent certificate")
+		a.stop(unauthorized(cause))
+	case ctx.Err() != nil:
+		log.Info("action interrupted by shutdown; an interrupted drain is resumed at the next start")
+	default:
+		return false
+	}
+	return true
+}
+
 // resumeDrains finishes the drains interrupted by a restart (nodes with the
-// drain-in-progress annotation), without a new claim. The current local
-// policy is checked again, and the drain changes nothing until the backend
-// accepts its first progress.
+// drain-in-progress annotation), without a new claim, each in its own
+// goroutine: they do not delay the first poll. The current local policy is
+// checked again, and the drain changes nothing until the backend accepts its
+// first progress.
 func (a *Agent) resumeDrains(ctx context.Context) {
 	acts, dropped, err := a.exec.InProgressDrains(ctx)
 	if err != nil {
@@ -364,32 +489,7 @@ func (a *Agent) resumeDrains(ctx context.Context) {
 		a.log.Warn("unreadable drain-in-progress annotation removed; the node stays cordoned", "node", node)
 	}
 	for _, act := range acts {
-		if ctx.Err() != nil {
-			return
-		}
-		log := a.log.With("action_id", act.ActionID, "type", act.Type)
-		var res protocol.Result
-		if err := a.checkPolicy(ctx, act); isViolation(err) {
-			log.Warn("interrupted drain rejected by the local policy", "node", act.Params.Node, "reason", err)
-			if aerr := a.exec.AbandonDrain(ctx, act.Params.Node); aerr != nil {
-				log.Error("cannot remove the drain-in-progress annotation", "node", act.Params.Node, "err", aerr)
-			}
-			res = a.rejected(act, err)
-		} else if err != nil {
-			// Not a rejection: the annotation is kept and the node is left as it is.
-			log.Error("interrupted drain not resumed: the local policy could not be checked", "node", act.Params.Node, "err", err)
-			res = a.unchecked(act, err)
-		} else {
-			log.Info("resuming an interrupted drain", "node", act.Params.Node)
-			var send bool
-			if res, send = a.execute(ctx, act, log, true); !send {
-				continue
-			}
-		}
-		a.sendResult(ctx, act.ActionID, res, log)
-		a.mu.Lock()
-		a.lastActionID = act.ActionID
-		a.mu.Unlock()
+		a.start(ctx, act, a.log.With("action_id", act.ActionID, "type", act.Type), true)
 	}
 }
 
@@ -417,7 +517,8 @@ func (a *Agent) checkPolicy(ctx context.Context, act protocol.Action) error {
 
 // sendResult retries until the backend confirms: the result must never be
 // lost. It gives up only on 400/409/410, and on 401 or a rejected
-// certificate: nothing can be delivered until the agent registers again.
+// certificate, which stops the agent: nothing can be delivered until it
+// registers again.
 func (a *Agent) sendResult(ctx context.Context, id string, res protocol.Result, log *slog.Logger) {
 	backoff := a.cfg.InitialBackoff
 	for {
@@ -427,6 +528,7 @@ func (a *Agent) sendResult(ctx context.Context, id string, res protocol.Result, 
 		}
 		if backend.Unauthorized(err) {
 			log.Error("result not sent: the backend rejects the agent certificate", "status", res.Status, "err", err)
+			a.stop(unauthorized(err))
 			return
 		}
 		switch backend.Code(err) {

@@ -73,7 +73,7 @@ func New(version string) *Metrics {
 			Help:    "Execution time of the claimed actions.",
 			Buckets: []float64{1, 5, 15, 30, 60, 120, 300, 600, 1200, 1800},
 		}, []string{"type"}),
-		actionInProgress: gauge("action_in_progress", "1 while an action runs."),
+		actionInProgress: gauge("action_in_progress", "Actions running now (waiting ones not counted)."),
 		certExpiry:       gauge("certificate_expiry_timestamp_seconds", "Unix time when the certificate in use expires."),
 		renewals: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: namespace, Name: "certificate_renewals_total",
@@ -142,11 +142,19 @@ func (m *Metrics) ActionOutcome(actionType, outcome string) {
 	m.actions.WithLabelValues(typeLabel(actionType), outcome).Inc()
 }
 
-func (m *Metrics) ActionRunning(running bool) {
+// ActionStarted and ActionFinished count the actions running now.
+func (m *Metrics) ActionStarted() {
 	if m == nil {
 		return
 	}
-	m.actionInProgress.Set(boolValue(running))
+	m.actionInProgress.Inc()
+}
+
+func (m *Metrics) ActionFinished() {
+	if m == nil {
+		return
+	}
+	m.actionInProgress.Dec()
 }
 
 func (m *Metrics) ObserveActionDuration(actionType string, d time.Duration) {
