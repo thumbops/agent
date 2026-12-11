@@ -16,10 +16,16 @@ import (
 	"github.com/thumbops/agent/internal/actions"
 	"github.com/thumbops/agent/internal/backend"
 	"github.com/thumbops/agent/internal/health"
-	"github.com/thumbops/agent/internal/kube"
 	"github.com/thumbops/agent/internal/metrics"
 	"github.com/thumbops/agent/internal/policy"
 	"github.com/thumbops/agent/internal/protocol"
+
+	authv1 "k8s.io/api/authorization/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/kubernetes"
 )
 
 type Config struct {
@@ -36,6 +42,9 @@ type Config struct {
 	Status         StatusSource
 	StatusInterval time.Duration // default 60s
 	StatusRetry    time.Duration // until the first summary is ready; default 5s
+	// Nodes, if set, gives the heartbeat its node counts from a cache; while
+	// it is not ready the heartbeat lists the nodes.
+	Nodes NodeSource
 	// Metrics and Health are optional (nil records nothing).
 	Metrics *metrics.Metrics
 	Health  *health.State
@@ -53,10 +62,16 @@ type StatusSource interface {
 	Collect(at time.Time) (s protocol.ClusterStatus, ok bool)
 }
 
+// NodeSource counts the cluster's nodes from a cache. It never blocks: ok is
+// false while the cache is not synced (status off or missing RBAC).
+type NodeSource interface {
+	NodeCounts() (total, ready int, ok bool)
+}
+
 type Agent struct {
 	cfg     Config
 	backend *backend.Client
-	kube    *kube.Client
+	kube    kubernetes.Interface
 	exec    *actions.Executor
 	policy  *policy.Policy
 	log     *slog.Logger
@@ -85,7 +100,7 @@ func unauthorized(cause error) error {
 	return fmt.Errorf("%w (%v)", ErrUnauthorized, cause)
 }
 
-func New(cfg Config, b *backend.Client, k *kube.Client, exec *actions.Executor, pol *policy.Policy) *Agent {
+func New(cfg Config, b *backend.Client, k kubernetes.Interface, exec *actions.Executor, pol *policy.Policy) *Agent {
 	if cfg.HeartbeatInterval == 0 {
 		cfg.HeartbeatInterval = 60 * time.Second
 	}
@@ -501,8 +516,8 @@ func (a *Agent) checkPolicy(ctx context.Context, act protocol.Action) error {
 		return err
 	}
 	if protocol.IsNodeAction(act.Type) {
-		n, err := a.kube.GetNode(ctx, act.Params.Node)
-		if kube.IsNotFound(err) {
+		n, err := a.kube.CoreV1().Nodes().Get(ctx, act.Params.Node, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
 			return nil // there is no node to protect: the executor reports it
 		}
 		if err != nil {
@@ -510,7 +525,7 @@ func (a *Agent) checkPolicy(ctx context.Context, act protocol.Action) error {
 			// read succeeded the control plane check would be skipped.
 			return fmt.Errorf("cannot read node %s to check it against the local policy, the node was not changed: %w", act.Params.Node, err)
 		}
-		return a.policy.CheckNode(n.Metadata.Name, n.Metadata.Labels)
+		return a.policy.CheckNode(n.Name, n.Labels)
 	}
 	return nil
 }
@@ -546,31 +561,34 @@ func (a *Agent) sendResult(ctx context.Context, id string, res protocol.Result, 
 	}
 }
 
+// permission is a verb on a resource, checked with a
+// SelfSubjectAccessReview.
+type permission struct{ verb, group, resource, subresource string }
+
 // Permissions checked for each action type, reported in the heartbeat.
-var actionPermissions = map[string][]kube.ResourceAttributes{
+var actionPermissions = map[string][]permission{
 	protocol.ActionRolloutRestart: workloadPermissions(protocol.KindDeployment),
 	protocol.ActionScale:          workloadPermissions(protocol.KindDeployment),
-	protocol.ActionCordon:         {{Verb: "get", Resource: "nodes"}, {Verb: "patch", Resource: "nodes"}},
-	protocol.ActionUncordon:       {{Verb: "get", Resource: "nodes"}, {Verb: "patch", Resource: "nodes"}},
+	protocol.ActionCordon:         {{verb: "get", resource: "nodes"}, {verb: "patch", resource: "nodes"}},
+	protocol.ActionUncordon:       {{verb: "get", resource: "nodes"}, {verb: "patch", resource: "nodes"}},
 	protocol.ActionDrain: {
-		{Verb: "get", Resource: "nodes"}, {Verb: "patch", Resource: "nodes"},
-		{Verb: "list", Resource: "pods"}, {Verb: "create", Resource: "pods", Subresource: "eviction"},
+		{verb: "get", resource: "nodes"}, {verb: "patch", resource: "nodes"},
+		{verb: "list", resource: "pods"}, {verb: "create", resource: "pods", subresource: "eviction"},
 	},
 }
 
 // permissions checks the RBAC each action needs, with one
-// SelfSubjectAccessReview per distinct verb and resource. The first map is
-// the heartbeat's permissions (Deployments for rollout-restart and scale);
-// the second is its workload_permissions, per workload kind.
+// SelfSubjectAccessReview per distinct permission. The first map is the
+// heartbeat's permissions (Deployments for rollout-restart and scale); the
+// second is its workload_permissions, per workload kind.
 func (a *Agent) permissions(ctx context.Context) (map[string]bool, map[string]map[string]bool) {
-	cache := map[kube.ResourceAttributes]bool{}
-	canAll := func(needed []kube.ResourceAttributes) bool {
-		for _, attrs := range needed {
-			allowed, seen := cache[attrs]
+	cache := map[permission]bool{}
+	canAll := func(needed []permission) bool {
+		for _, p := range needed {
+			allowed, seen := cache[p]
 			if !seen {
-				ok, err := a.kube.CanI(ctx, attrs)
-				allowed = err == nil && ok
-				cache[attrs] = allowed
+				allowed = a.canI(ctx, p)
+				cache[p] = allowed
 			}
 			if !allowed {
 				return false
@@ -594,28 +612,65 @@ func (a *Agent) permissions(ctx context.Context) (map[string]bool, map[string]ma
 	return perms, workload
 }
 
+// canI reports whether the agent has a permission; an error counts as no.
+func (a *Agent) canI(ctx context.Context, p permission) bool {
+	review, err := a.kube.AuthorizationV1().SelfSubjectAccessReviews().Create(ctx, &authv1.SelfSubjectAccessReview{
+		Spec: authv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authv1.ResourceAttributes{
+			Verb: p.verb, Group: p.group, Resource: p.resource, Subresource: p.subresource,
+		}},
+	}, metav1.CreateOptions{})
+	return err == nil && review.Status.Allowed
+}
+
 // workloadPermissions is what rollout-restart and scale need on a kind.
-func workloadPermissions(kind string) []kube.ResourceAttributes {
-	res := kube.WorkloadResource(kind)
-	return []kube.ResourceAttributes{{Verb: "get", Group: "apps", Resource: res}, {Verb: "patch", Group: "apps", Resource: res}}
+func workloadPermissions(kind string) []permission {
+	res := map[string]string{
+		protocol.KindDeployment: "deployments", protocol.KindStatefulSet: "statefulsets", protocol.KindDaemonSet: "daemonsets",
+	}[kind]
+	return []permission{{verb: "get", group: "apps", resource: res}, {verb: "patch", group: "apps", resource: res}}
+}
+
+// nodeCounts takes the node counts from the cache when it is synced, and
+// lists the nodes otherwise: the heartbeat never waits for an informer.
+func (a *Agent) nodeCounts(ctx context.Context) (total, ready int, err error) {
+	if a.cfg.Nodes != nil {
+		if total, ready, ok := a.cfg.Nodes.NodeCounts(); ok {
+			return total, ready, nil
+		}
+	}
+	nodes, err := a.kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return 0, 0, err
+	}
+	for i := range nodes.Items {
+		if nodeReady(&nodes.Items[i]) {
+			ready++
+		}
+	}
+	return len(nodes.Items), ready, nil
+}
+
+// nodeReady reports whether the node has the condition Ready=True.
+func nodeReady(n *corev1.Node) bool {
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func (a *Agent) heartbeat(ctx context.Context) error {
 	defer a.cfg.Health.HeartbeatAttempted() // any outcome proves the loop is alive
 	req := protocol.HeartbeatRequest{AgentVersion: a.cfg.Version}
 	req.Permissions, req.WorkloadPermissions = a.permissions(ctx)
-	if v, err := a.kube.ServerVersion(ctx); err == nil {
-		req.KubernetesVersion = v
+	if v, err := discovery.ToServerVersionInterfaceWithContext(a.kube.Discovery()).ServerVersionWithContext(ctx); err == nil {
+		req.KubernetesVersion = v.GitVersion
 	} else {
 		a.log.Warn("cannot read the Kubernetes version", "err", err)
 	}
-	if nodes, err := a.kube.ListNodes(ctx); err == nil {
-		req.Nodes.Total = len(nodes)
-		for i := range nodes {
-			if nodes[i].Ready() {
-				req.Nodes.Ready++
-			}
-		}
+	if total, ready, err := a.nodeCounts(ctx); err == nil {
+		req.Nodes.Total, req.Nodes.Ready = total, ready
 	} else {
 		a.log.Warn("cannot list the nodes", "err", err)
 	}

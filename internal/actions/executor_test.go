@@ -7,33 +7,54 @@ import (
 	"testing"
 	"time"
 
-	"github.com/thumbops/agent/internal/kube"
-	"github.com/thumbops/agent/internal/kubefake"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"github.com/thumbops/agent/internal/kubetest"
 	"github.com/thumbops/agent/internal/protocol"
 )
 
-func setup(t *testing.T) (*kubefake.Server, *Executor) {
+func setup(t *testing.T) (*kubetest.Cluster, *Executor) {
 	t.Helper()
-	fk := kubefake.New()
-	t.Cleanup(fk.Close)
-	e := New(fk.Client())
+	fk := kubetest.New()
+	e := New(fk)
 	e.PollInterval = 10 * time.Millisecond
 	return fk, e
 }
 
 func intp(v int) *int { return &v }
 
-func ctrl(kind, name string) []kube.OwnerReference {
+func ctrl(kind, name string) []metav1.OwnerReference {
 	yes := true
-	return []kube.OwnerReference{{Kind: kind, Name: name, Controller: &yes}}
+	return []metav1.OwnerReference{{Kind: kind, Name: name, Controller: &yes}}
 }
 
-func pod(ns, name, node string, owners []kube.OwnerReference) kube.Pod {
-	return kube.Pod{
-		Metadata: kube.ObjectMeta{Name: name, Namespace: ns, OwnerReferences: owners},
-		Spec:     kube.PodSpec{NodeName: node},
-		Status:   kube.PodStatus{Phase: "Running"},
+func pod(ns, name, node string, owners []metav1.OwnerReference) corev1.Pod {
+	return corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, OwnerReferences: owners},
+		Spec:       corev1.PodSpec{NodeName: node},
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 	}
+}
+
+// workloadView is what the tests check on a Deployment, StatefulSet or
+// DaemonSet.
+type workloadView struct {
+	annotations, template map[string]string
+	replicas              *int32
+}
+
+func view(fk *kubetest.Cluster, kind, ns, name string) workloadView {
+	switch kind {
+	case protocol.KindStatefulSet:
+		s := fk.StatefulSet(ns, name)
+		return workloadView{s.Annotations, s.Spec.Template.Annotations, s.Spec.Replicas}
+	case protocol.KindDaemonSet:
+		d := fk.DaemonSet(ns, name)
+		return workloadView{d.Annotations, d.Spec.Template.Annotations, nil}
+	}
+	d := fk.Deployment(ns, name)
+	return workloadView{d.Annotations, d.Spec.Template.Annotations, d.Spec.Replicas}
 }
 
 func expectStatus(t *testing.T, r protocol.Result, want string) {
@@ -54,14 +75,14 @@ func TestRolloutRestart(t *testing.T) {
 	expectStatus(t, r, protocol.StatusSucceeded)
 
 	d := fk.Deployment("payments", "payments-api")
-	if d.Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+	if d.Spec.Template.Annotations[annotationRestartedAt] == "" {
 		t.Fatal("restartedAt annotation missing on the template")
 	}
-	if got := d.Metadata.Annotations[AnnotationLastActionID]; got != "a1" {
+	if got := d.Annotations[AnnotationLastActionID]; got != "a1" {
 		t.Fatalf("last-action-id annotation = %q", got)
 	}
 	var stored protocol.Result
-	if err := json.Unmarshal([]byte(d.Metadata.Annotations[AnnotationLastResult]), &stored); err != nil || stored.Status != protocol.StatusSucceeded {
+	if err := json.Unmarshal([]byte(d.Annotations[AnnotationLastResult]), &stored); err != nil || stored.Status != protocol.StatusSucceeded {
 		t.Fatalf("invalid result stored in the annotation: %v %+v", err, stored)
 	}
 	if r.StartedAt.IsZero() || r.FinishedAt.Before(r.StartedAt) {
@@ -113,43 +134,42 @@ func TestScale(t *testing.T) {
 
 func TestWorkloadKinds(t *testing.T) {
 	cases := []struct {
-		name     string
-		resource string
-		act      protocol.Action
-		check    func(t *testing.T, w kube.Workload, r protocol.Result)
+		name  string
+		act   protocol.Action
+		check func(t *testing.T, w workloadView, r protocol.Result)
 	}{
-		{"restart statefulset", "statefulsets",
+		{"restart statefulset",
 			protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "db", Kind: protocol.KindStatefulSet, Name: "pg"}},
-			func(t *testing.T, w kube.Workload, r protocol.Result) {
-				if w.Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+			func(t *testing.T, w workloadView, r protocol.Result) {
+				if w.template[annotationRestartedAt] == "" {
 					t.Fatal("restartedAt annotation missing on the template")
 				}
 				if r.Message != "rollout of statefulset db/pg started" || r.Details["on_delete"] != nil {
 					t.Fatalf("unexpected result: %+v", r)
 				}
 			}},
-		{"restart daemonset", "daemonsets",
+		{"restart daemonset",
 			protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "logging", Kind: protocol.KindDaemonSet, Name: "fluent-bit"}},
-			func(t *testing.T, w kube.Workload, r protocol.Result) {
-				if w.Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+			func(t *testing.T, w workloadView, r protocol.Result) {
+				if w.template[annotationRestartedAt] == "" {
 					t.Fatal("restartedAt annotation missing on the template")
 				}
 				if r.Message != "rollout of daemonset logging/fluent-bit started" {
 					t.Fatalf("unexpected message: %s", r.Message)
 				}
 			}},
-		{"restart deployment by kind and name", "deployments",
+		{"restart deployment by kind and name",
 			protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "payments", Kind: protocol.KindDeployment, Name: "payments-api"}},
-			func(t *testing.T, w kube.Workload, r protocol.Result) {
-				if w.Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+			func(t *testing.T, w workloadView, r protocol.Result) {
+				if w.template[annotationRestartedAt] == "" {
 					t.Fatal("restartedAt annotation missing on the template")
 				}
 			}},
-		{"scale statefulset", "statefulsets",
+		{"scale statefulset",
 			protocol.Action{Type: protocol.ActionScale, Params: protocol.Params{Namespace: "db", Kind: protocol.KindStatefulSet, Name: "pg", Replicas: intp(1)}},
-			func(t *testing.T, w kube.Workload, r protocol.Result) {
-				if *w.Spec.Replicas != 1 {
-					t.Fatalf("replicas = %d, expected 1", *w.Spec.Replicas)
+			func(t *testing.T, w workloadView, r protocol.Result) {
+				if *w.replicas != 1 {
+					t.Fatalf("replicas = %d, expected 1", *w.replicas)
 				}
 				if r.Message != "statefulset db/pg scaled from 3 to 1 replicas" {
 					t.Fatalf("unexpected message: %s", r.Message)
@@ -165,9 +185,10 @@ func TestWorkloadKinds(t *testing.T) {
 			tc.act.ActionID = "w1"
 			r := e.Execute(context.Background(), tc.act, nil)
 			expectStatus(t, r, protocol.StatusSucceeded)
-			obj := fk.Workload(tc.resource, tc.act.Params.Namespace, tc.act.Params.Name)
-			if obj.Metadata.Annotations[AnnotationLastActionID] != "w1" || obj.Metadata.Annotations[AnnotationLastResult] == "" {
-				t.Fatalf("idempotency annotations missing: %v", obj.Metadata.Annotations)
+			kind := tc.act.Params.Kind
+			obj := view(fk, kind, tc.act.Params.Namespace, tc.act.Params.Name)
+			if obj.annotations[AnnotationLastActionID] != "w1" || obj.annotations[AnnotationLastResult] == "" {
+				t.Fatalf("idempotency annotations missing: %v", obj.annotations)
 			}
 			tc.check(t, obj, r)
 
@@ -191,7 +212,7 @@ func TestRolloutRestartOnDelete(t *testing.T) {
 	if r.Details["on_delete"] != true || !strings.Contains(r.Message, "replaced only when they are deleted") {
 		t.Fatalf("the result must say the pods are not replaced: %+v", r)
 	}
-	if fk.Workload("daemonsets", "kube-system", "cni").Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+	if fk.DaemonSet("kube-system", "cni").Spec.Template.Annotations[annotationRestartedAt] == "" {
 		t.Fatal("restartedAt annotation missing on the template")
 	}
 }
@@ -297,7 +318,7 @@ func TestDrain(t *testing.T) {
 	fk.AddPod(pod("payments", "api-2", "worker-1", ctrl("ReplicaSet", "api-rs")))
 	fk.AddPod(pod("kube-system", "fluent-bit-x", "worker-1", ctrl("DaemonSet", "fluent-bit")))
 	static := pod("kube-system", "kube-proxy-worker-1", "worker-1", nil)
-	static.Metadata.Annotations = map[string]string{annotationMirrorPod: "abc"}
+	static.Annotations = map[string]string{annotationMirrorPod: "abc"}
 	fk.AddPod(static)
 	done := pod("batch", "job-1-xyz", "worker-1", ctrl("Job", "job-1"))
 	done.Status.Phase = "Succeeded"
@@ -324,7 +345,7 @@ func TestDrain(t *testing.T) {
 	if got := len(fk.Evictions()); got != 2 {
 		t.Fatalf("expected 2 evictions, found %d: %v", got, fk.Evictions())
 	}
-	if fk.Node("worker-1").Metadata.Annotations[AnnotationLastActionID] != "d1" {
+	if fk.Node("worker-1").Annotations[AnnotationLastActionID] != "d1" {
 		t.Fatal("action annotation missing on the node")
 	}
 	if !strings.Contains(r.Message, "2 pods evicted, 3 skipped") {
@@ -336,7 +357,7 @@ func TestDrainBlockedByEmptyDir(t *testing.T) {
 	fk, e := setup(t)
 	fk.AddNode("worker-1", true, nil)
 	p := pod("payments", "cache-1", "worker-1", ctrl("ReplicaSet", "cache-rs"))
-	p.Spec.Volumes = []kube.Volume{{Name: "tmp", EmptyDir: json.RawMessage(`{}`)}}
+	p.Spec.Volumes = []corev1.Volume{{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 	fk.AddPod(p)
 
 	r := e.Execute(context.Background(), protocol.Action{ActionID: "d1", Type: protocol.ActionDrain, Params: protocol.Params{Node: "worker-1"}}, nil)
@@ -402,9 +423,9 @@ type progressLog struct{ got []protocol.Progress }
 
 func (l *progressLog) add(p protocol.Progress) { l.got = append(l.got, p) }
 
-func inProgress(t *testing.T, n kube.Node) map[string]any {
+func inProgress(t *testing.T, n *corev1.Node) map[string]any {
 	t.Helper()
-	raw, ok := n.Metadata.Annotations[AnnotationDrainInProgress]
+	raw, ok := n.Annotations[AnnotationDrainInProgress]
 	if !ok {
 		return nil
 	}
@@ -423,7 +444,7 @@ func TestDrainProgressAndAnnotation(t *testing.T) {
 	fk.BlockEviction("payments", "api-2", 3) // PDB: three rejections
 
 	var log progressLog
-	var atFirst kube.Node
+	var atFirst *corev1.Node
 	firstSeen := false
 	var patchesAtFirst []string
 	r := e.Execute(context.Background(), protocol.Action{ActionID: "d1", Type: protocol.ActionDrain,
@@ -440,7 +461,7 @@ func TestDrainProgressAndAnnotation(t *testing.T) {
 	// The cordon and the annotation arrive in one patch: at the first progress
 	// report there is exactly one node patch and it did both.
 	if len(patchesAtFirst) != 1 || !atFirst.Spec.Unschedulable || inProgress(t, atFirst)["action_id"] != "d1" {
-		t.Fatalf("cordon and annotation must come in one patch: %v %+v", patchesAtFirst, atFirst.Metadata.Annotations)
+		t.Fatalf("cordon and annotation must come in one patch: %v %+v", patchesAtFirst, atFirst.Annotations)
 	}
 	if len(log.got) < 2 {
 		t.Fatalf("expected several progress reports, got %d", len(log.got))
@@ -469,7 +490,7 @@ func TestDrainProgressAndAnnotation(t *testing.T) {
 	if st := inProgress(t, fk.Node("worker-1")); st != nil {
 		t.Fatalf("the in-progress annotation must be removed at the end: %v", st)
 	}
-	if fk.Node("worker-1").Metadata.Annotations[AnnotationLastActionID] != "d1" {
+	if fk.Node("worker-1").Annotations[AnnotationLastActionID] != "d1" {
 		t.Fatal("result annotation missing")
 	}
 }
@@ -505,9 +526,9 @@ func TestDrainStoppedByTheBackend(t *testing.T) {
 	}
 	n := fk.Node("worker-1")
 	if inProgress(t, n) != nil || !n.Spec.Unschedulable {
-		t.Fatalf("expected no annotation and a cordoned node: %+v", n.Metadata.Annotations)
+		t.Fatalf("expected no annotation and a cordoned node: %+v", n.Annotations)
 	}
-	if n.Metadata.Annotations[AnnotationLastActionID] == "d1" {
+	if n.Annotations[AnnotationLastActionID] == "d1" {
 		t.Fatal("a stopped drain must not write a result annotation")
 	}
 	if len(fk.Evictions()) != 0 {
@@ -586,7 +607,7 @@ func TestInProgressDrainsDropsUnreadableAnnotations(t *testing.T) {
 	if err != nil || len(acts) != 0 || len(dropped) != 1 || dropped[0] != "worker-1" {
 		t.Fatalf("got %v %v %v", acts, dropped, err)
 	}
-	if _, ok := fk.Node("worker-1").Metadata.Annotations[AnnotationDrainInProgress]; ok {
+	if _, ok := fk.Node("worker-1").Annotations[AnnotationDrainInProgress]; ok {
 		t.Fatal("an unreadable annotation must be removed")
 	}
 }
@@ -638,7 +659,7 @@ func TestDrainResumeWithABlocker(t *testing.T) {
 	}
 	n := fk.Node("worker-1")
 	if !n.Spec.Unschedulable || inProgress(t, n) != nil {
-		t.Fatalf("expected a cordoned node with no annotation: %+v", n.Metadata.Annotations)
+		t.Fatalf("expected a cordoned node with no annotation: %+v", n.Annotations)
 	}
 }
 
@@ -677,7 +698,7 @@ func TestDrainResumeStoppedBeforeAnyChange(t *testing.T) {
 		t.Fatal("a resume the backend no longer authorizes must not cordon the node")
 	}
 	if inProgress(t, n) != nil {
-		t.Fatalf("the in-progress annotation must be removed: %+v", n.Metadata.Annotations)
+		t.Fatalf("the in-progress annotation must be removed: %+v", n.Annotations)
 	}
 	if len(fk.Evictions()) != 0 {
 		t.Fatalf("no eviction: %v", fk.Evictions())

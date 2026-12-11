@@ -13,11 +13,16 @@ There are five actions: `rollout-restart`, `scale`, `cordon`, `uncordon`,
 
 ## Design choices
 
-- **Actions on the Kubernetes REST API, status with client-go.** The actions
-  talk directly to the REST API (merge patch, Eviction API,
-  SelfSubjectAccessReview) through a small client written with the standard
-  library. The cluster status for the dashboard uses client-go informers, so
-  building a summary never queries the API server.
+- **One Kubernetes client: client-go.** The actions use the typed clientset
+  (merge patch, Eviction API, SelfSubjectAccessReview); the cluster status for
+  the dashboard uses informers, so building a summary never queries the API
+  server. The API server is always reached directly, never through
+  `HTTP(S)_PROXY`.
+- **A cheap heartbeat.** One SelfSubjectAccessReview per distinct permission,
+  and the node counts from the status informer cache once it has synced: the
+  nodes are listed only while the cache is not ready (`--status=false`,
+  missing `thumbops-agent-status` RBAC, startup). The heartbeat never waits
+  for an informer.
 - **Cluster status** (`PUT /v1/agent/status`): every 60 s
   (`--status-interval`) and right away when the backend asks for it
   (`status_requested`). Nodes (all up to 100, then only the ones with
@@ -122,7 +127,6 @@ authentication:
 cmd/thumbops-agent   agent command
 cmd/mock-backend     mock backend for local development (HTTP, or HTTPS with mTLS)
 internal/protocol    protocol messages
-internal/kube        minimal Kubernetes REST client
 internal/actions     action execution
 internal/policy      cluster local policy
 internal/backend     backend client
@@ -132,7 +136,7 @@ internal/agent       main loop
 internal/status      cluster status: informers and summary
 internal/metrics     Prometheus metrics (private registry)
 internal/health      liveness and readiness probes
-internal/kubefake    fake API server (tests)
+internal/kubetest    client-go fake clientset with the agent's reactors (tests)
 internal/mockbackend mock backend (tests and development)
 charts/thumbops-agent  Helm chart (source of deploy/agent.yaml)
 deploy/agent.yaml    generated from the chart: RBAC, policy, Deployment
@@ -147,7 +151,9 @@ test/e2e             end-to-end tests on kind
 go test -race ./...
 ```
 
-The tests use an in-memory fake API server and mock backend. Among other
+The tests use the client-go fake clientset (with reactors for denied verbs,
+PodDisruptionBudgets on the Eviction API and transient API errors) and a mock
+backend. Among other
 things they cover: idempotency, drain with PDBs, emptyDir and pods without a
 controller, drain timeout, policy rejections, control plane nodes, expired
 actions, already claimed actions, clock skew, result retries, 401, 426,

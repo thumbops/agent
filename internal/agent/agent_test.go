@@ -21,17 +21,18 @@ import (
 	"github.com/thumbops/agent/internal/enroll"
 	"github.com/thumbops/agent/internal/health"
 	"github.com/thumbops/agent/internal/identity"
-	"github.com/thumbops/agent/internal/kube"
-	"github.com/thumbops/agent/internal/kubefake"
+	"github.com/thumbops/agent/internal/kubetest"
 	"github.com/thumbops/agent/internal/metrics"
 	"github.com/thumbops/agent/internal/mockbackend"
 	"github.com/thumbops/agent/internal/policy"
 	"github.com/thumbops/agent/internal/protocol"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 type env struct {
 	mb    *mockbackend.Server
-	fk    *kubefake.Server
+	fk    *kubetest.Cluster
 	agent *Agent
 }
 
@@ -41,14 +42,12 @@ func newEnv(t *testing.T, pol *policy.Policy, opts ...func(*Config)) *env {
 	mb.Poll = protocol.PollConfig{WaitSeconds: 1}
 	srv := httptest.NewServer(mb.Handler())
 	t.Cleanup(srv.Close)
-	fk := kubefake.New()
-	t.Cleanup(fk.Close)
+	fk := kubetest.New()
 	fk.AddNode("worker-1", true, nil)
 	fk.AddNode("worker-2", false, nil)
 	fk.AddDeployment("payments", "payments-api", 3)
 
-	k := fk.Client()
-	exec := actions.New(k)
+	exec := actions.New(fk)
 	exec.PollInterval = 10 * time.Millisecond
 	if pol == nil {
 		pol = &policy.Policy{
@@ -67,7 +66,7 @@ func newEnv(t *testing.T, pol *policy.Policy, opts ...func(*Config)) *env {
 	for _, o := range opts {
 		o(&cfg)
 	}
-	a := New(cfg, backend.New(backend.Options{BaseURL: srv.URL}), k, exec, pol)
+	a := New(cfg, backend.New(backend.Options{BaseURL: srv.URL}), fk, exec, pol)
 	return &env{mb: mb, fk: fk, agent: a}
 }
 
@@ -199,10 +198,10 @@ func TestWorkloadKindsThroughPolicy(t *testing.T) {
 				t.Fatalf("%s: expected succeeded, got %+v", id, res)
 			}
 		}
-		if got := *e.fk.Workload("statefulsets", "db", "pg").Spec.Replicas; got != 3 {
+		if got := *e.fk.StatefulSet("db", "pg").Spec.Replicas; got != 3 {
 			t.Fatalf("statefulset replicas = %d, expected 3", got)
 		}
-		if e.fk.Workload("daemonsets", "logging", "fluent-bit").Spec.Template.Metadata.Annotations["kubectl.kubernetes.io/restartedAt"] == "" {
+		if e.fk.DaemonSet("logging", "fluent-bit").Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] == "" {
 			t.Fatal("the DaemonSet was not restarted")
 		}
 	})
@@ -371,9 +370,7 @@ func TestExpiredCertificateStopsAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fk := kubefake.New()
-	t.Cleanup(fk.Close)
-	k := fk.Client()
+	k := kubetest.New()
 	a := New(Config{
 		Version:           "0.1.0-test",
 		HeartbeatInterval: 50 * time.Millisecond,
@@ -634,14 +631,8 @@ func TestHeartbeatAttemptKeepsLivenessWhenBackendIsDown(t *testing.T) {
 	}
 }
 
-func podOn(ns, name, node string) kube.Pod {
-	yes := true
-	return kube.Pod{
-		Metadata: kube.ObjectMeta{Name: name, Namespace: ns, UID: name,
-			OwnerReferences: []kube.OwnerReference{{Kind: "ReplicaSet", Name: "rs", Controller: &yes}}},
-		Spec:   kube.PodSpec{NodeName: node},
-		Status: kube.PodStatus{Phase: "Running"},
-	}
+func podOn(ns, name, node string) corev1.Pod {
+	return kubetest.Pod(ns, name, node, "ReplicaSet", "rs")
 }
 
 func waitUntil(t *testing.T, cond func() bool) {
@@ -696,7 +687,7 @@ func TestDrainStoppedWhenTheBackendCancels(t *testing.T) {
 	if _, ok := e.mb.Result("d1"); ok {
 		t.Fatal("no result must be sent for a cancelled action")
 	}
-	if _, ok := e.fk.Node("worker-1").Metadata.Annotations[actions.AnnotationDrainInProgress]; ok {
+	if _, ok := e.fk.Node("worker-1").Annotations[actions.AnnotationDrainInProgress]; ok {
 		t.Fatal("the in-progress annotation must be removed")
 	}
 }
@@ -735,7 +726,7 @@ func TestInterruptedDrainOfAnActionTheBackendNoLongerTracks(t *testing.T) {
 	stop := e.run(t)
 	defer stop()
 	waitUntil(t, func() bool {
-		_, ok := e.fk.Node("worker-1").Metadata.Annotations[actions.AnnotationDrainInProgress]
+		_, ok := e.fk.Node("worker-1").Annotations[actions.AnnotationDrainInProgress]
 		return !ok
 	})
 	if n := len(e.fk.Evictions()); n != 0 {
@@ -758,7 +749,7 @@ func interruptDrain(e *env, cordoned bool) {
 }
 
 func annotated(e *env) bool {
-	_, ok := e.fk.Node("worker-1").Metadata.Annotations[actions.AnnotationDrainInProgress]
+	_, ok := e.fk.Node("worker-1").Annotations[actions.AnnotationDrainInProgress]
 	return ok
 }
 
@@ -1061,5 +1052,47 @@ func TestResumedDrainDoesNotDelayThePoll(t *testing.T) {
 	}
 	if _, ok := e.mb.Result("d1"); ok {
 		t.Fatal("the resumed drain must still be running")
+	}
+}
+
+type nodeCache struct {
+	total, ready int
+	synced       bool
+}
+
+func (c nodeCache) NodeCounts() (int, int, bool) { return c.total, c.ready, c.synced }
+
+// One heartbeat makes one access review per distinct permission, and lists
+// the nodes only when the informer cache cannot answer.
+func TestHeartbeatAPICalls(t *testing.T) {
+	cases := []struct {
+		name         string
+		nodes        NodeSource
+		lists        int
+		total, ready int
+	}{
+		{"no cache", nil, 1, 2, 1},
+		{"cache not synced", nodeCache{total: 9, ready: 9}, 1, 2, 1},
+		{"cache synced", nodeCache{total: 5, ready: 4, synced: true}, 0, 5, 4},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, nil, func(c *Config) { c.Nodes = tc.nodes })
+			if err := e.agent.heartbeat(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			// get and patch on nodes, deployments, statefulsets and
+			// daemonsets; list pods; create pods/eviction.
+			if n := e.fk.Count("create", "selfsubjectaccessreviews"); n != 10 {
+				t.Fatalf("access reviews = %d, want 10 (one per distinct permission)", n)
+			}
+			if n := e.fk.Count("list", "nodes"); n != tc.lists {
+				t.Fatalf("node lists = %d, want %d", n, tc.lists)
+			}
+			hbs := e.mb.Heartbeats()
+			if len(hbs) != 1 || hbs[0].Nodes.Total != tc.total || hbs[0].Nodes.Ready != tc.ready {
+				t.Fatalf("heartbeat nodes: %+v", hbs)
+			}
+		})
 	}
 }

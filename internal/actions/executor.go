@@ -16,7 +16,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/thumbops/agent/internal/kube"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/client-go/kubernetes"
+
 	"github.com/thumbops/agent/internal/protocol"
 )
 
@@ -66,7 +72,7 @@ func readDrainState(ann map[string]string) (drainState, bool) {
 const maxBlockedInProgress = 20
 
 type Executor struct {
-	Kube         *kube.Client
+	Kube         kubernetes.Interface
 	Now          func() time.Time
 	PollInterval time.Duration // wait between attempts during a drain
 
@@ -75,7 +81,7 @@ type Executor struct {
 	SelfNamespace, SelfName string
 }
 
-func New(k *kube.Client) *Executor {
+func New(k kubernetes.Interface) *Executor {
 	return &Executor{Kube: k, Now: time.Now, PollInterval: 2 * time.Second}
 }
 
@@ -127,9 +133,9 @@ func (e *Executor) succeeded(start time.Time, details map[string]any, format str
 // describe turns an API error into a message for the on-call engineer.
 func describe(err error, what string) string {
 	switch {
-	case kube.IsNotFound(err):
+	case apierrors.IsNotFound(err):
 		return what + " not found"
-	case kube.IsForbidden(err):
+	case apierrors.IsForbidden(err):
 		return "permission denied on " + what + ": check the agent's ClusterRole"
 	default:
 		return "Kubernetes API error on " + what + ": " + err.Error()
@@ -168,19 +174,19 @@ func (e *Executor) rejected(start time.Time, format string, args ...any) protoco
 
 // workload resolves and reads the target of rollout-restart and scale.
 // When it returns a result, the action ends there.
-func (e *Executor) workload(ctx context.Context, a protocol.Action, start time.Time) (protocol.Workload, *kube.Workload, *protocol.Result) {
+func (e *Executor) workload(ctx context.Context, a protocol.Action, start time.Time) (protocol.Workload, workloadObj, *protocol.Result) {
 	w, err := protocol.ResolveWorkload(a)
 	if err != nil {
 		r := e.rejected(start, "%s", err.Error())
-		return w, nil, &r
+		return w, workloadObj{}, &r
 	}
-	obj, err := e.Kube.GetWorkload(ctx, kube.WorkloadResource(w.Kind), w.Namespace, w.Name)
+	obj, err := e.getWorkload(ctx, w)
 	if err != nil {
 		r := e.failed(start, "%s", describe(err, w.String()))
-		return w, nil, &r
+		return w, obj, &r
 	}
-	if r, ok := previousResult(obj.Metadata.Annotations, a.ActionID); ok {
-		return w, nil, &r
+	if r, ok := previousResult(obj.annotations, a.ActionID); ok {
+		return w, obj, &r
 	}
 	return w, obj, nil
 }
@@ -193,7 +199,7 @@ func (e *Executor) rolloutRestart(ctx context.Context, a protocol.Action, start 
 	now := e.Now().UTC().Format(time.RFC3339)
 	details := map[string]any{"restarted_at": now}
 	res := e.succeeded(start, details, "rollout of %s started", w)
-	if obj.Spec.UpdateStrategy != nil && obj.Spec.UpdateStrategy.Type == "OnDelete" {
+	if obj.onDelete {
 		// The template changes, but the controller replaces a pod only
 		// when it is deleted: say so instead of claiming a rollout.
 		details["on_delete"] = true
@@ -207,7 +213,7 @@ func (e *Executor) rolloutRestart(ctx context.Context, a protocol.Action, start 
 			"annotations": map[string]any{annotationRestartedAt: now},
 		}}},
 	}
-	if _, err := e.Kube.PatchWorkload(ctx, kube.WorkloadResource(w.Kind), w.Namespace, w.Name, patch); err != nil {
+	if err := e.patchWorkload(ctx, w, patch); err != nil {
 		return e.failed(start, "%s", describe(err, w.String()))
 	}
 	return res
@@ -223,8 +229,8 @@ func (e *Executor) scale(ctx context.Context, a protocol.Action, start time.Time
 	}
 	want := *a.Params.Replicas
 	prev := 1 // Kubernetes default when replicas is not set
-	if obj.Spec.Replicas != nil {
-		prev = int(*obj.Spec.Replicas)
+	if obj.replicas != nil {
+		prev = int(*obj.replicas)
 	}
 	res := e.succeeded(start, map[string]any{"previous_replicas": prev, "replicas": want},
 		"%s scaled from %d to %d replicas", w, prev, want)
@@ -233,7 +239,7 @@ func (e *Executor) scale(ctx context.Context, a protocol.Action, start time.Time
 		"metadata": map[string]any{"annotations": resultAnnotations(a.ActionID, res)},
 		"spec":     map[string]any{"replicas": want},
 	}
-	if _, err := e.Kube.PatchWorkload(ctx, kube.WorkloadResource(w.Kind), w.Namespace, w.Name, patch); err != nil {
+	if err := e.patchWorkload(ctx, w, patch); err != nil {
 		return e.failed(start, "%s", describe(err, w.String()))
 	}
 	return res
@@ -245,11 +251,11 @@ func (e *Executor) setSchedulable(ctx context.Context, a protocol.Action, start 
 		return e.failed(start, "node parameter is required")
 	}
 	what := "node " + node
-	n, err := e.Kube.GetNode(ctx, node)
+	n, err := e.Kube.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
 	if err != nil {
 		return e.failed(start, "%s", describe(err, what))
 	}
-	if r, ok := previousResult(n.Metadata.Annotations, a.ActionID); ok {
+	if r, ok := previousResult(n.Annotations, a.ActionID); ok {
 		return r
 	}
 	cordon := a.Type == protocol.ActionCordon
@@ -267,17 +273,17 @@ func (e *Executor) setSchedulable(ctx context.Context, a protocol.Action, start 
 		"metadata": map[string]any{"annotations": ann},
 		"spec":     map[string]any{"unschedulable": cordon},
 	}
-	if _, err := e.Kube.PatchNode(ctx, node, patch); err != nil {
+	if err := e.patchNode(ctx, node, patch); err != nil {
 		return e.failed(start, "%s", describe(err, what))
 	}
 	return res
 }
 
-func podKey(p kube.Pod) string { return p.Metadata.Namespace + "/" + p.Metadata.Name }
+func podKey(p corev1.Pod) string { return p.Namespace + "/" + p.Name }
 
-func hasEmptyDir(p kube.Pod) bool {
+func hasEmptyDir(p corev1.Pod) bool {
 	for _, v := range p.Spec.Volumes {
-		if len(v.EmptyDir) > 0 {
+		if v.EmptyDir != nil {
 			return true
 		}
 	}
@@ -288,18 +294,18 @@ func hasEmptyDir(p kube.Pod) bool {
 // AnnotationDrainInProgress), rebuilt as actions to resume. Unreadable
 // annotations are removed and their nodes returned in dropped.
 func (e *Executor) InProgressDrains(ctx context.Context) (actions []protocol.Action, dropped []string, err error) {
-	nodes, err := e.Kube.ListNodes(ctx)
+	nodes, err := e.Kube.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return nil, nil, err
 	}
-	for _, n := range nodes {
-		name := n.Metadata.Name
-		if _, ok := n.Metadata.Annotations[AnnotationDrainInProgress]; !ok {
+	for _, n := range nodes.Items {
+		name := n.Name
+		if _, ok := n.Annotations[AnnotationDrainInProgress]; !ok {
 			continue
 		}
-		st, ok := readDrainState(n.Metadata.Annotations)
+		st, ok := readDrainState(n.Annotations)
 		if !ok {
-			if _, perr := e.Kube.PatchNode(ctx, name, map[string]any{"metadata": map[string]any{"annotations": map[string]any{AnnotationDrainInProgress: nil}}}); perr != nil {
+			if perr := e.AbandonDrain(ctx, name); perr != nil {
 				dropped = append(dropped, fmt.Sprintf("%s (annotation not removed: %v)", name, perr))
 			} else {
 				dropped = append(dropped, name)
@@ -325,37 +331,37 @@ func (e *Executor) drain(ctx context.Context, a protocol.Action, start time.Time
 		total = time.Duration(a.Params.TimeoutSeconds) * time.Second
 	}
 	what := "node " + node
-	n, err := e.Kube.GetNode(ctx, node)
+	n, err := e.Kube.CoreV1().Nodes().Get(ctx, node, metav1.GetOptions{})
 	if err != nil {
 		return e.failed(start, "%s", describe(err, what))
 	}
-	if r, ok := previousResult(n.Metadata.Annotations, a.ActionID); ok {
+	if r, ok := previousResult(n.Annotations, a.ActionID); ok {
 		return r
 	}
 	// This action's drain already started before an agent restart: resume
 	// it with the time left.
 	left := total
-	st, resumed := readDrainState(n.Metadata.Annotations)
+	st, resumed := readDrainState(n.Annotations)
 	resumed = resumed && st.ActionID == a.ActionID
 	if resumed {
 		start = st.StartedAt.UTC()
 		left = total - e.Now().Sub(st.StartedAt)
 	}
-	pods, err := e.Kube.ListPodsOnNode(ctx, node)
+	pods, err := e.podsOn(ctx, node)
 	if err != nil {
 		return e.failed(start, "%s", describe(err, "pods on "+what))
 	}
 
-	var toEvict []kube.Pod
+	var toEvict []corev1.Pod
 	var blockers []string
 	var self string
 	skipped := map[string]int{}
 	for _, p := range pods {
-		ref := p.ControllerRef()
+		ref := metav1.GetControllerOf(&p)
 		switch {
-		case p.Status.Phase == "Succeeded" || p.Status.Phase == "Failed":
+		case p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed:
 			skipped["terminated"]++
-		case p.Metadata.Annotations[annotationMirrorPod] != "":
+		case p.Annotations[annotationMirrorPod] != "":
 			skipped["static"]++
 		case ref != nil && ref.Kind == "DaemonSet":
 			skipped["daemonset"]++
@@ -370,7 +376,7 @@ func (e *Executor) drain(ctx context.Context, a protocol.Action, start time.Time
 			toEvict = append(toEvict, p)
 		}
 	}
-	report := func(evicted, remaining int, blocked []kube.Pod, waiting bool) {
+	report := func(evicted, remaining int, blocked []corev1.Pod, waiting bool) {
 		if progress == nil {
 			return
 		}
@@ -398,7 +404,7 @@ func (e *Executor) drain(ctx context.Context, a protocol.Action, start time.Time
 		}
 		// Re-assert the cordon: the node may have been uncordoned by hand
 		// while the agent was down.
-		if _, err := e.Kube.PatchNode(ctx, node, map[string]any{"spec": map[string]any{"unschedulable": true}}); err != nil {
+		if err := e.patchNode(ctx, node, map[string]any{"spec": map[string]any{"unschedulable": true}}); err != nil {
 			return e.failed(start, "%s", describe(err, what))
 		}
 		if len(blockers) > 0 {
@@ -418,7 +424,7 @@ func (e *Executor) drain(ctx context.Context, a protocol.Action, start time.Time
 			"spec":     map[string]any{"unschedulable": true},
 			"metadata": map[string]any{"annotations": map[string]any{AnnotationDrainInProgress: string(state)}},
 		}
-		if _, err := e.Kube.PatchNode(ctx, node, patch); err != nil {
+		if err := e.patchNode(ctx, node, patch); err != nil {
 			return e.failed(start, "%s", describe(err, what))
 		}
 		report(0, len(toEvict), nil, false)
@@ -434,12 +440,12 @@ func (e *Executor) drain(ctx context.Context, a protocol.Action, start time.Time
 	// prevent moving the others, and is retried in the next round.
 	pending := toEvict
 	for len(pending) > 0 {
-		var blocked []kube.Pod
+		var blocked []corev1.Pod
 		for _, p := range pending {
-			err := e.Kube.EvictPod(dctx, p.Metadata.Namespace, p.Metadata.Name)
+			err := e.evict(dctx, p)
 			switch {
-			case err == nil, kube.IsNotFound(err):
-			case kube.IsTooManyRequests(err):
+			case err == nil, apierrors.IsNotFound(err):
+			case apierrors.IsTooManyRequests(err):
 				blocked = append(blocked, p)
 			case dctx.Err() != nil:
 				return e.finishDrain(ctx, a, node, e.drainTimeout(start, node, total, append(blocked, p)))
@@ -457,12 +463,12 @@ func (e *Executor) drain(ctx context.Context, a protocol.Action, start time.Time
 	// Wait until the pods are really gone from the node.
 	remaining := toEvict
 	for len(remaining) > 0 {
-		var still []kube.Pod
+		var still []corev1.Pod
 		for _, p := range remaining {
-			cur, err := e.Kube.GetPod(dctx, p.Metadata.Namespace, p.Metadata.Name)
+			cur, err := e.Kube.CoreV1().Pods(p.Namespace).Get(dctx, p.Name, metav1.GetOptions{})
 			switch {
-			case kube.IsNotFound(err):
-			case err == nil && cur.Metadata.UID != p.Metadata.UID:
+			case apierrors.IsNotFound(err):
+			case err == nil && cur.UID != p.UID:
 				// same name but a new pod (e.g. StatefulSet): the original is gone
 			case err == nil:
 				still = append(still, p)
@@ -511,7 +517,7 @@ func (e *Executor) finishDrain(ctx context.Context, a protocol.Action, node stri
 	}
 	ann := resultAnnotations(a.ActionID, res)
 	ann[AnnotationDrainInProgress] = nil
-	if _, err := e.Kube.PatchNode(ctx, node, map[string]any{"metadata": map[string]any{"annotations": ann}}); err != nil {
+	if err := e.patchNode(ctx, node, map[string]any{"metadata": map[string]any{"annotations": ann}}); err != nil {
 		// The drain itself is done: if only the annotation is missing, a new
 		// delivery repeats a drain with no effect, so the result stands.
 		if res.Details == nil {
@@ -525,16 +531,40 @@ func (e *Executor) finishDrain(ctx context.Context, a protocol.Action, node stri
 // AbandonDrain removes the in-progress annotation of a drain that must not
 // be resumed, and changes nothing else: the node stays as it is.
 func (e *Executor) AbandonDrain(ctx context.Context, node string) error {
-	_, err := e.Kube.PatchNode(ctx, node, map[string]any{"metadata": map[string]any{"annotations": map[string]any{AnnotationDrainInProgress: nil}}})
-	return err
+	return e.patchNode(ctx, node, map[string]any{"metadata": map[string]any{"annotations": map[string]any{AnnotationDrainInProgress: nil}}})
 }
 
-func (e *Executor) isSelf(p kube.Pod) bool {
+// podsOn lists the pods scheduled on a node.
+func (e *Executor) podsOn(ctx context.Context, node string) ([]corev1.Pod, error) {
+	l, err := e.Kube.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", node).String(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	pods := l.Items[:0]
+	for _, p := range l.Items {
+		if p.Spec.NodeName == node { // the fake clientset ignores field selectors
+			pods = append(pods, p)
+		}
+	}
+	return pods, nil
+}
+
+// evict uses the Eviction API, which honors PodDisruptionBudgets (the API
+// server responds 429 if the eviction would violate a PDB).
+func (e *Executor) evict(ctx context.Context, p corev1.Pod) error {
+	return e.Kube.PolicyV1().Evictions(p.Namespace).Evict(ctx, &policyv1.Eviction{
+		ObjectMeta: metav1.ObjectMeta{Name: p.Name, Namespace: p.Namespace},
+	})
+}
+
+func (e *Executor) isSelf(p corev1.Pod) bool {
 	return e.SelfName != "" && e.SelfNamespace != "" &&
-		p.Metadata.Name == e.SelfName && p.Metadata.Namespace == e.SelfNamespace
+		p.Name == e.SelfName && p.Namespace == e.SelfNamespace
 }
 
-func (e *Executor) drainTimeout(start time.Time, node string, timeout time.Duration, pods []kube.Pod) protocol.Result {
+func (e *Executor) drainTimeout(start time.Time, node string, timeout time.Duration, pods []corev1.Pod) protocol.Result {
 	names := make([]string, 0, len(pods))
 	for _, p := range pods {
 		names = append(names, podKey(p))

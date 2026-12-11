@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/informers"
@@ -23,6 +24,7 @@ type Collector struct {
 	pods    corelisters.PodLister
 	deps    appslisters.DeploymentLister
 	synced  []cache.InformerSynced
+	nodesOK cache.InformerSynced
 	exclude []string
 }
 
@@ -40,6 +42,7 @@ func NewCollector(cs kubernetes.Interface, excludeNamespaces []string) *Collecto
 		pods:    pods.Lister(),
 		deps:    deps.Lister(),
 		synced:  []cache.InformerSynced{nodes.Informer().HasSynced, pods.Informer().HasSynced, deps.Informer().HasSynced},
+		nodesOK: nodes.Informer().HasSynced,
 		exclude: excludeNamespaces,
 	}
 }
@@ -70,6 +73,27 @@ func (c *Collector) Collect(at time.Time) (s protocol.ClusterStatus, ok bool) {
 		return s, false
 	}
 	return Summarize(nodes, pods, deps, Options{Now: at, ExcludeNamespaces: c.exclude}), true
+}
+
+// NodeCounts counts the cached nodes, total and Ready, for the heartbeat.
+// It never blocks and never queries the API server: ok is false until the
+// node cache has synced.
+func (c *Collector) NodeCounts() (total, ready int, ok bool) {
+	if !c.nodesOK() {
+		return 0, 0, false
+	}
+	nodes, err := c.nodes.List(labels.Everything())
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, n := range nodes {
+		for _, cond := range n.Status.Conditions {
+			if cond.Type == corev1.NodeReady && cond.Status == corev1.ConditionTrue {
+				ready++
+			}
+		}
+	}
+	return len(nodes), ready, true
 }
 
 // stripForStatus drops what the summary never reads, to keep the caches
