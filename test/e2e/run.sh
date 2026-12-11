@@ -229,16 +229,19 @@ kubectl -n thumbops port-forward deploy/thumbops-agent "$METRICS_PORT:9090" >/de
 agent_pf_pid=$!
 wait_for "port-forward to the agent" 30 curl -fsS "http://localhost:$METRICS_PORT/readyz"
 curl -fsS "http://localhost:$METRICS_PORT/healthz" >/dev/null
-for series in \
-  'thumbops_agent_actions_total{outcome="succeeded",type="scale"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="rollout-restart"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="cordon"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="drain"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="uncordon"}' \
-  'thumbops_agent_actions_total{outcome="rejected",type="scale"}' \
-  'thumbops_agent_actions_total{outcome="rejected",type="cordon"}' \
-  'thumbops_agent_status_ready'; do
-  [[ $(metric "$series") == 1 ]] || { echo "$series = $(metric "$series"), expected 1" >&2; exit 1; }
+# SERIES=EXPECTED: scale and rollout-restart also ran on the StatefulSet and
+# the DaemonSet, and the scale of the DaemonSet was rejected.
+for check in \
+  'thumbops_agent_actions_total{outcome="succeeded",type="scale"}=2' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="rollout-restart"}=3' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="cordon"}=1' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="drain"}=1' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="uncordon"}=1' \
+  'thumbops_agent_actions_total{outcome="rejected",type="scale"}=2' \
+  'thumbops_agent_actions_total{outcome="rejected",type="cordon"}=1' \
+  'thumbops_agent_status_ready=1'; do
+  series=${check%=*} want=${check##*=}
+  [[ $(metric "$series") == "$want" ]] || { echo "$series = $(metric "$series"), expected $want" >&2; exit 1; }
 done
 (( $(metric 'thumbops_agent_certificate_renewals_total{result="success"}') >= 1 ))
 # Large gauges come in exponent form (1.7e+09): round with awk, whose parsing
