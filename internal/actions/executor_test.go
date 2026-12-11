@@ -106,8 +106,127 @@ func TestScale(t *testing.T) {
 	if r.Details["previous_replicas"] != 3 || r.Details["replicas"] != 6 {
 		t.Fatalf("invalid details: %+v", r.Details)
 	}
-	if r.Message != "payments/payments-api scaled from 3 to 6 replicas" {
+	if r.Message != "deployment payments/payments-api scaled from 3 to 6 replicas" {
 		t.Fatalf("unexpected message: %s", r.Message)
+	}
+}
+
+func TestWorkloadKinds(t *testing.T) {
+	cases := []struct {
+		name     string
+		resource string
+		act      protocol.Action
+		check    func(t *testing.T, w kube.Workload, r protocol.Result)
+	}{
+		{"restart statefulset", "statefulsets",
+			protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "db", Kind: protocol.KindStatefulSet, Name: "pg"}},
+			func(t *testing.T, w kube.Workload, r protocol.Result) {
+				if w.Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+					t.Fatal("restartedAt annotation missing on the template")
+				}
+				if r.Message != "rollout of statefulset db/pg started" || r.Details["on_delete"] != nil {
+					t.Fatalf("unexpected result: %+v", r)
+				}
+			}},
+		{"restart daemonset", "daemonsets",
+			protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "logging", Kind: protocol.KindDaemonSet, Name: "fluent-bit"}},
+			func(t *testing.T, w kube.Workload, r protocol.Result) {
+				if w.Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+					t.Fatal("restartedAt annotation missing on the template")
+				}
+				if r.Message != "rollout of daemonset logging/fluent-bit started" {
+					t.Fatalf("unexpected message: %s", r.Message)
+				}
+			}},
+		{"restart deployment by kind and name", "deployments",
+			protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "payments", Kind: protocol.KindDeployment, Name: "payments-api"}},
+			func(t *testing.T, w kube.Workload, r protocol.Result) {
+				if w.Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+					t.Fatal("restartedAt annotation missing on the template")
+				}
+			}},
+		{"scale statefulset", "statefulsets",
+			protocol.Action{Type: protocol.ActionScale, Params: protocol.Params{Namespace: "db", Kind: protocol.KindStatefulSet, Name: "pg", Replicas: intp(1)}},
+			func(t *testing.T, w kube.Workload, r protocol.Result) {
+				if *w.Spec.Replicas != 1 {
+					t.Fatalf("replicas = %d, expected 1", *w.Spec.Replicas)
+				}
+				if r.Message != "statefulset db/pg scaled from 3 to 1 replicas" {
+					t.Fatalf("unexpected message: %s", r.Message)
+				}
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fk, e := setup(t)
+			fk.AddDeployment("payments", "payments-api", 3)
+			fk.AddStatefulSet("db", "pg", 3, "RollingUpdate")
+			fk.AddDaemonSet("logging", "fluent-bit", "RollingUpdate")
+			tc.act.ActionID = "w1"
+			r := e.Execute(context.Background(), tc.act, nil)
+			expectStatus(t, r, protocol.StatusSucceeded)
+			obj := fk.Workload(tc.resource, tc.act.Params.Namespace, tc.act.Params.Name)
+			if obj.Metadata.Annotations[AnnotationLastActionID] != "w1" || obj.Metadata.Annotations[AnnotationLastResult] == "" {
+				t.Fatalf("idempotency annotations missing: %v", obj.Metadata.Annotations)
+			}
+			tc.check(t, obj, r)
+
+			// Replay: same result, no second patch.
+			again := e.Execute(context.Background(), tc.act, nil)
+			if again.Details["replayed"] != true || again.Message != r.Message || len(fk.Patches()) != 1 {
+				t.Fatalf("replay repeated the action: %+v, patches %v", again, fk.Patches())
+			}
+		})
+	}
+}
+
+func TestRolloutRestartOnDelete(t *testing.T) {
+	fk, e := setup(t)
+	fk.AddDaemonSet("kube-system", "cni", "OnDelete")
+	r := e.Execute(context.Background(), protocol.Action{
+		ActionID: "a1", Type: protocol.ActionRolloutRestart,
+		Params: protocol.Params{Namespace: "kube-system", Kind: protocol.KindDaemonSet, Name: "cni"},
+	}, nil)
+	expectStatus(t, r, protocol.StatusSucceeded)
+	if r.Details["on_delete"] != true || !strings.Contains(r.Message, "replaced only when they are deleted") {
+		t.Fatalf("the result must say the pods are not replaced: %+v", r)
+	}
+	if fk.Workload("daemonsets", "kube-system", "cni").Spec.Template.Metadata.Annotations[annotationRestartedAt] == "" {
+		t.Fatal("restartedAt annotation missing on the template")
+	}
+}
+
+func TestWorkloadParamsRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		act  protocol.Action
+		want string
+	}{
+		{"scale daemonset", protocol.Action{Type: protocol.ActionScale,
+			Params: protocol.Params{Namespace: "logging", Kind: protocol.KindDaemonSet, Name: "fluent-bit", Replicas: intp(2)}}, "does not apply to a DaemonSet"},
+		{"unknown kind", protocol.Action{Type: protocol.ActionRolloutRestart,
+			Params: protocol.Params{Namespace: "batch", Kind: "CronJob", Name: "nightly"}}, "unknown workload kind"},
+		{"deployment with another kind", protocol.Action{Type: protocol.ActionRolloutRestart,
+			Params: protocol.Params{Namespace: "db", Kind: protocol.KindStatefulSet, Deployment: "pg"}}, "kind is StatefulSet"},
+		{"name and deployment differ", protocol.Action{Type: protocol.ActionRolloutRestart,
+			Params: protocol.Params{Namespace: "payments", Name: "a", Deployment: "payments-api"}}, "differ"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fk, e := setup(t)
+			fk.AddDeployment("payments", "payments-api", 3)
+			fk.AddDaemonSet("logging", "fluent-bit", "RollingUpdate")
+			fk.AddStatefulSet("db", "pg", 1, "RollingUpdate")
+			tc.act.ActionID = "x1"
+			r := e.Execute(context.Background(), tc.act, nil)
+			expectStatus(t, r, protocol.StatusRejected)
+			if !strings.Contains(r.Message, tc.want) {
+				t.Fatalf("message %q, expected it to contain %q", r.Message, tc.want)
+			}
+			if len(fk.Patches()) != 0 {
+				t.Fatalf("no change expected, patches: %v", fk.Patches())
+			}
+		})
 	}
 }
 

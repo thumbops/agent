@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -116,7 +117,8 @@ func TestEndToEndScale(t *testing.T) {
 
 func TestHeartbeatContent(t *testing.T) {
 	e := newEnv(t, nil)
-	e.fk.Deny("create", "", "pods", "eviction") // no drain
+	e.fk.Deny("create", "", "pods", "eviction")  // no drain
+	e.fk.Deny("patch", "apps", "daemonsets", "") // no DaemonSet restart
 	stop := e.run(t)
 	e.mb.Enqueue(protocol.Action{ActionID: "act-1", Type: protocol.ActionCordon, Params: protocol.Params{Node: "worker-1"}})
 	if _, ok := e.mb.WaitResult("act-1", 5*time.Second); !ok {
@@ -133,17 +135,77 @@ func TestHeartbeatContent(t *testing.T) {
 	}
 	last := hbs[len(hbs)-1]
 	if last.AgentVersion != "0.1.0-test" || last.KubernetesVersion != "v1.34.3" {
-		t.Fatalf("versioni: %+v", last)
+		t.Fatalf("versions: %+v", last)
 	}
 	if last.Nodes.Total != 2 || last.Nodes.Ready != 1 {
-		t.Fatalf("nodi: %+v", last.Nodes)
+		t.Fatalf("nodes: %+v", last.Nodes)
 	}
 	if last.Permissions[protocol.ActionDrain] || !last.Permissions[protocol.ActionCordon] || !last.Permissions[protocol.ActionScale] {
-		t.Fatalf("permessi: %+v", last.Permissions)
+		t.Fatalf("permissions: %+v", last.Permissions)
+	}
+	wp := last.WorkloadPermissions
+	want := map[string]map[string]bool{
+		protocol.ActionRolloutRestart: {protocol.KindDeployment: true, protocol.KindStatefulSet: true, protocol.KindDaemonSet: false},
+		protocol.ActionScale:          {protocol.KindDeployment: true, protocol.KindStatefulSet: true},
+	}
+	if !reflect.DeepEqual(wp, want) {
+		t.Fatalf("workload_permissions = %+v, want %+v", wp, want)
 	}
 	if last.LastActionID != "act-1" {
 		t.Fatalf("last_action_id = %q", last.LastActionID)
 	}
+}
+
+func TestWorkloadKindsThroughPolicy(t *testing.T) {
+	sts := protocol.Params{Namespace: "db", Kind: protocol.KindStatefulSet, Name: "pg"}
+	ds := protocol.Params{Namespace: "logging", Kind: protocol.KindDaemonSet, Name: "fluent-bit"}
+
+	t.Run("default policy: Deployments only", func(t *testing.T) {
+		e := newEnv(t, nil)
+		e.fk.AddStatefulSet("db", "pg", 2, "RollingUpdate")
+		e.fk.AddDaemonSet("logging", "fluent-bit", "RollingUpdate")
+		stop := e.run(t)
+		defer stop()
+		e.mb.Enqueue(protocol.Action{ActionID: "sts", Type: protocol.ActionRolloutRestart, Params: sts})
+		e.mb.Enqueue(protocol.Action{ActionID: "ds", Type: protocol.ActionRolloutRestart, Params: ds})
+		for _, id := range []string{"sts", "ds"} {
+			res, ok := e.mb.WaitResult(id, 5*time.Second)
+			if !ok || res.Status != protocol.StatusRejected {
+				t.Fatalf("%s: expected rejected, got %+v", id, res)
+			}
+		}
+		if len(e.fk.Patches()) != 0 {
+			t.Fatalf("no change expected on the cluster, found: %v", e.fk.Patches())
+		}
+	})
+
+	t.Run("allowed kinds", func(t *testing.T) {
+		e := newEnv(t, &policy.Policy{
+			AllowedActions: protocol.ActionTypes,
+			AllowedKinds:   protocol.WorkloadKinds,
+		})
+		e.fk.AddStatefulSet("db", "pg", 2, "RollingUpdate")
+		e.fk.AddDaemonSet("logging", "fluent-bit", "RollingUpdate")
+		stop := e.run(t)
+		defer stop()
+		scale := sts
+		scale.Replicas = intp(3)
+		e.mb.Enqueue(protocol.Action{ActionID: "sts", Type: protocol.ActionRolloutRestart, Params: sts})
+		e.mb.Enqueue(protocol.Action{ActionID: "sts-scale", Type: protocol.ActionScale, Params: scale})
+		e.mb.Enqueue(protocol.Action{ActionID: "ds", Type: protocol.ActionRolloutRestart, Params: ds})
+		for _, id := range []string{"sts", "sts-scale", "ds"} {
+			res, ok := e.mb.WaitResult(id, 5*time.Second)
+			if !ok || res.Status != protocol.StatusSucceeded {
+				t.Fatalf("%s: expected succeeded, got %+v", id, res)
+			}
+		}
+		if got := *e.fk.Workload("statefulsets", "db", "pg").Spec.Replicas; got != 3 {
+			t.Fatalf("statefulset replicas = %d, expected 3", got)
+		}
+		if e.fk.Workload("daemonsets", "logging", "fluent-bit").Spec.Template.Metadata.Annotations["kubectl.kubernetes.io/restartedAt"] == "" {
+			t.Fatal("the DaemonSet was not restarted")
+		}
+	})
 }
 
 func TestPolicyRejection(t *testing.T) {

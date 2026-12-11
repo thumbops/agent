@@ -8,7 +8,8 @@ It implements protocol v1, described in `protocol/protocol.md` in
 the `thumbops/spec` repository: registration with a bootstrap token and mTLS,
 heartbeat, long polling, claim, result reporting and certificate renewal.
 There are five actions: `rollout-restart`, `scale`, `cordon`, `uncordon`,
-`drain`.
+`drain`. `rollout-restart` acts on Deployments, StatefulSets and DaemonSets,
+`scale` on Deployments and StatefulSets.
 
 ## Design choices
 
@@ -31,7 +32,16 @@ There are five actions: `rollout-restart`, `scale`, `cordon`, `uncordon`,
   `.../last-action-result`, in the same patch as the change. If the agent
   restarts before sending the result, on the next delivery it resends the
   result without repeating the action.
-- **Scale in a single deployment patch**, so replicas and annotations change
+- **Workload kinds.** `rollout-restart` and `scale` name their target with
+  `kind` (`Deployment` when missing, `StatefulSet`, `DaemonSet`) and `name`;
+  the older `deployment` parameter still works for Deployments. A restart
+  sets `kubectl.kubernetes.io/restartedAt` on the pod template, as `kubectl
+  rollout restart` does; with `updateStrategy: OnDelete` the result says the
+  pods are replaced only when they are deleted (`details.on_delete`). A
+  `scale` on a DaemonSet, an unknown kind or inconsistent parameters are
+  `rejected` without touching the cluster. The heartbeat reports the RBAC
+  per kind in `workload_permissions`.
+- **Scale in a single workload patch**, so replicas and annotations change
   together.
 - **Drain like `kubectl drain`**: it skips DaemonSet, static and terminated
   pods, and the agent's own pod (reported in the result: it moves at the
@@ -51,6 +61,8 @@ There are five actions: `rollout-restart`, `scale`, `cordon`, `uncordon`,
   evictions, leaves the node cordoned and sends no result.
 - **Local policy in JSON** (ConfigMap). Without a file the policy denies
   everything. Besides action types, namespaces and a replica maximum, it
+  lists the workload kinds allowed (`allowed_kinds`, Deployments only when
+  missing, so an upgrade does not widen what a cluster allows) and it
   protects control plane nodes by default; a node that cannot be read for
   that check is not acted on.
 - **Certificate rotation without a restart.** The client certificate is
@@ -148,7 +160,8 @@ renewal and rejected certificates.
 sets the image, the backend URL, the bootstrap token, the intervals and the
 node selector; the backend CA is passed with `--set-file`) next to the mock backend in
 HTTPS with mTLS. It then checks registration, scale,
-rollout-restart, cordon, drain, uncordon, two policy rejections, a
+rollout-restart (on a Deployment, a StatefulSet and a DaemonSet), scale of a
+StatefulSet, cordon, drain, uncordon, three rejections, a
 certificate renewal, the agent's permissions on Secrets, the identity kept
 across a restart and a new registration with a new bootstrap token. It also
 covers `helm upgrade`, uninstall and reinstall keeping the identity. The

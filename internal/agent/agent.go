@@ -548,8 +548,8 @@ func (a *Agent) sendResult(ctx context.Context, id string, res protocol.Result, 
 
 // Permissions checked for each action type, reported in the heartbeat.
 var actionPermissions = map[string][]kube.ResourceAttributes{
-	protocol.ActionRolloutRestart: {{Verb: "get", Group: "apps", Resource: "deployments"}, {Verb: "patch", Group: "apps", Resource: "deployments"}},
-	protocol.ActionScale:          {{Verb: "get", Group: "apps", Resource: "deployments"}, {Verb: "patch", Group: "apps", Resource: "deployments"}},
+	protocol.ActionRolloutRestart: workloadPermissions(protocol.KindDeployment),
+	protocol.ActionScale:          workloadPermissions(protocol.KindDeployment),
 	protocol.ActionCordon:         {{Verb: "get", Resource: "nodes"}, {Verb: "patch", Resource: "nodes"}},
 	protocol.ActionUncordon:       {{Verb: "get", Resource: "nodes"}, {Verb: "patch", Resource: "nodes"}},
 	protocol.ActionDrain: {
@@ -558,25 +558,52 @@ var actionPermissions = map[string][]kube.ResourceAttributes{
 	},
 }
 
-func (a *Agent) permissions(ctx context.Context) map[string]bool {
-	perms := make(map[string]bool, len(protocol.ActionTypes))
-	for _, t := range protocol.ActionTypes {
-		ok := true
-		for _, attrs := range actionPermissions[t] {
-			allowed, err := a.kube.CanI(ctx, attrs)
-			if err != nil || !allowed {
-				ok = false
-				break
+// permissions checks the RBAC each action needs, with one
+// SelfSubjectAccessReview per distinct verb and resource. The first map is
+// the heartbeat's permissions (Deployments for rollout-restart and scale);
+// the second is its workload_permissions, per workload kind.
+func (a *Agent) permissions(ctx context.Context) (map[string]bool, map[string]map[string]bool) {
+	cache := map[kube.ResourceAttributes]bool{}
+	canAll := func(needed []kube.ResourceAttributes) bool {
+		for _, attrs := range needed {
+			allowed, seen := cache[attrs]
+			if !seen {
+				ok, err := a.kube.CanI(ctx, attrs)
+				allowed = err == nil && ok
+				cache[attrs] = allowed
+			}
+			if !allowed {
+				return false
 			}
 		}
-		perms[t] = ok
+		return true
 	}
-	return perms
+	perms := make(map[string]bool, len(protocol.ActionTypes))
+	for _, t := range protocol.ActionTypes {
+		perms[t] = canAll(actionPermissions[t])
+	}
+	workload := map[string]map[string]bool{}
+	for _, t := range protocol.ActionTypes {
+		for _, kind := range protocol.WorkloadKindsFor(t) {
+			if workload[t] == nil {
+				workload[t] = map[string]bool{}
+			}
+			workload[t][kind] = canAll(workloadPermissions(kind))
+		}
+	}
+	return perms, workload
+}
+
+// workloadPermissions is what rollout-restart and scale need on a kind.
+func workloadPermissions(kind string) []kube.ResourceAttributes {
+	res := kube.WorkloadResource(kind)
+	return []kube.ResourceAttributes{{Verb: "get", Group: "apps", Resource: res}, {Verb: "patch", Group: "apps", Resource: res}}
 }
 
 func (a *Agent) heartbeat(ctx context.Context) error {
 	defer a.cfg.Health.HeartbeatAttempted() // any outcome proves the loop is alive
-	req := protocol.HeartbeatRequest{AgentVersion: a.cfg.Version, Permissions: a.permissions(ctx)}
+	req := protocol.HeartbeatRequest{AgentVersion: a.cfg.Version}
+	req.Permissions, req.WorkloadPermissions = a.permissions(ctx)
 	if v, err := a.kube.ServerVersion(ctx); err == nil {
 		req.KubernetesVersion = v
 	} else {

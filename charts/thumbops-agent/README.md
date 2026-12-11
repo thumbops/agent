@@ -28,8 +28,8 @@ and pass `--set bootstrap.existingSecret=<name>` instead.
 | `bootstrap.existingSecret` | `""` | Existing Secret with the token (not together with `bootstrap.token`) |
 | `bootstrap.key` | `token` | Key of the token in `existingSecret` |
 | `identity.secretName` | `thumbops-agent-identity` | Secret with the agent's key and certificate |
-| `policy` | see `values.yaml` | Local policy; the release namespace is always denied |
-| `rbac.actions` | `true` | Permissions for the five actions |
+| `policy` | see `values.yaml` | Local policy; the release namespace is always denied. `policy.allowed_kinds` (default `[Deployment]`) adds `StatefulSet` and `DaemonSet` to `rollout-restart` and `scale` |
+| `rbac.actions` | `true` | Permissions for the five actions (`get`, `patch` on Deployments, StatefulSets and DaemonSets) |
 | `rbac.status` | `true` | Read-only permissions for the cluster status; `false` turns the status off |
 | `heartbeatInterval`, `statusInterval` | `""` (60s) | |
 | `logLevel` | `info` | `debug`, `info`, `warn`, `error` |

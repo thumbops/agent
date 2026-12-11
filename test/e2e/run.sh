@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end test on kind: the agent installed with the Helm chart (real
-# RBAC) registers with the mock backend over mTLS, runs approved actions,
+# RBAC) registers with the mock backend over mTLS, runs approved actions
+# (on a Deployment, a StatefulSet and a DaemonSet),
 # rejects the ones outside the policy, renews its certificate, exposes health
 # probes and metrics, keeps its identity (in a Secret) across restarts,
 # survives helm upgrade, uninstall and reinstall with its identity, registers
@@ -166,6 +167,45 @@ kubectl rollout status deploy/web --timeout=120s
 run_action succeeded '{"type":"rollout-restart","params":{"namespace":"default","deployment":"web"}}'
 kubectl rollout status deploy/web --timeout=120s
 
+log "StatefulSet and DaemonSet"
+kubectl apply -f - <<'YAML'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: { name: db, namespace: default }
+spec:
+  serviceName: db
+  replicas: 1
+  selector: { matchLabels: { app: db } }
+  template:
+    metadata: { labels: { app: db } }
+    spec:
+      containers: [{ name: pause, image: registry.k8s.io/pause:3.10 }]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: { name: shipper, namespace: default }
+spec:
+  selector: { matchLabels: { app: shipper } }
+  template:
+    metadata: { labels: { app: shipper } }
+    spec:
+      containers: [{ name: pause, image: registry.k8s.io/pause:3.10 }]
+YAML
+kubectl rollout status statefulset/db --timeout=120s
+kubectl rollout status daemonset/shipper --timeout=120s
+run_action succeeded '{"type":"rollout-restart","params":{"namespace":"default","kind":"StatefulSet","name":"db"}}'
+[[ -n $(kubectl get statefulset db -o jsonpath='{.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}') ]]
+kubectl rollout status statefulset/db --timeout=120s
+run_action succeeded '{"type":"scale","params":{"namespace":"default","kind":"StatefulSet","name":"db","replicas":2}}'
+[[ $(kubectl get statefulset db -o jsonpath='{.spec.replicas}') == 2 ]]
+kubectl rollout status statefulset/db --timeout=120s
+run_action succeeded '{"type":"rollout-restart","params":{"namespace":"default","kind":"DaemonSet","name":"shipper"}}'
+[[ -n $(kubectl get daemonset shipper -o jsonpath='{.spec.template.metadata.annotations.kubectl\.kubernetes\.io/restartedAt}') ]]
+kubectl rollout status daemonset/shipper --timeout=120s
+run_action rejected '{"type":"scale","params":{"namespace":"default","kind":"DaemonSet","name":"shipper","replicas":2}}'
+kubectl delete statefulset db
+kubectl delete daemonset shipper
+
 run_action succeeded "{\"type\":\"cordon\",\"params\":{\"node\":\"$workload_node\"}}"
 [[ $(kubectl get node "$workload_node" -o jsonpath='{.spec.unschedulable}') == true ]]
 
@@ -189,16 +229,19 @@ kubectl -n thumbops port-forward deploy/thumbops-agent "$METRICS_PORT:9090" >/de
 agent_pf_pid=$!
 wait_for "port-forward to the agent" 30 curl -fsS "http://localhost:$METRICS_PORT/readyz"
 curl -fsS "http://localhost:$METRICS_PORT/healthz" >/dev/null
-for series in \
-  'thumbops_agent_actions_total{outcome="succeeded",type="scale"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="rollout-restart"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="cordon"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="drain"}' \
-  'thumbops_agent_actions_total{outcome="succeeded",type="uncordon"}' \
-  'thumbops_agent_actions_total{outcome="rejected",type="scale"}' \
-  'thumbops_agent_actions_total{outcome="rejected",type="cordon"}' \
-  'thumbops_agent_status_ready'; do
-  [[ $(metric "$series") == 1 ]] || { echo "$series = $(metric "$series"), expected 1" >&2; exit 1; }
+# SERIES=EXPECTED: scale and rollout-restart also ran on the StatefulSet and
+# the DaemonSet, and the scale of the DaemonSet was rejected.
+for check in \
+  'thumbops_agent_actions_total{outcome="succeeded",type="scale"}=2' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="rollout-restart"}=3' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="cordon"}=1' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="drain"}=1' \
+  'thumbops_agent_actions_total{outcome="succeeded",type="uncordon"}=1' \
+  'thumbops_agent_actions_total{outcome="rejected",type="scale"}=2' \
+  'thumbops_agent_actions_total{outcome="rejected",type="cordon"}=1' \
+  'thumbops_agent_status_ready=1'; do
+  series=${check%=*} want=${check##*=}
+  [[ $(metric "$series") == "$want" ]] || { echo "$series = $(metric "$series"), expected $want" >&2; exit 1; }
 done
 (( $(metric 'thumbops_agent_certificate_renewals_total{result="success"}') >= 1 ))
 # Large gauges come in exponent form (1.7e+09): round with awk, whose parsing

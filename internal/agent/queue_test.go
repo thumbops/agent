@@ -15,6 +15,12 @@ func TestTargetKey(t *testing.T) {
 		{protocol.Action{Type: protocol.ActionCordon, Params: protocol.Params{Node: "n1"}}, "node/n1"},
 		{protocol.Action{Type: protocol.ActionScale, Params: protocol.Params{Namespace: "ns", Deployment: "d"}}, "deployment/ns/d"},
 		{protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "ns", Deployment: "d"}}, "deployment/ns/d"},
+		{protocol.Action{Type: protocol.ActionScale, Params: protocol.Params{Namespace: "ns", Kind: protocol.KindDeployment, Name: "d"}}, "deployment/ns/d"},
+		{protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "ns", Kind: protocol.KindStatefulSet, Name: "d"}}, "statefulset/ns/d"},
+		{protocol.Action{Type: protocol.ActionScale, Params: protocol.Params{Namespace: "ns", Kind: protocol.KindStatefulSet, Name: "d"}}, "statefulset/ns/d"},
+		{protocol.Action{Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "ns", Kind: protocol.KindDaemonSet, Name: "d"}}, "daemonset/ns/d"},
+		{protocol.Action{ActionID: "y", Type: protocol.ActionScale, Params: protocol.Params{Namespace: "ns", Kind: protocol.KindDaemonSet, Name: "d"}}, "action/y"},
+		{protocol.Action{ActionID: "z", Type: protocol.ActionRolloutRestart, Params: protocol.Params{Namespace: "ns", Kind: "CronJob", Name: "d"}}, "action/z"},
 		{protocol.Action{ActionID: "x", Type: "unknown"}, "action/x"},
 	} {
 		if got := targetKey(c.act); got != c.want {

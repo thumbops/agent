@@ -38,9 +38,10 @@ metadata:
   labels:
     {{- include "thumbops-agent.labels" . | nindent 4 }}
 rules:
-  # rollout-restart and scale
+  # rollout-restart and scale (DaemonSets: restart only); the local
+  # policy's allowed_kinds decides which kinds are actually acted on
   - apiGroups: ["apps"]
-    resources: ["deployments"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
     verbs: ["get", "patch"]
   # cordon, uncordon, drain
   - apiGroups: [""]

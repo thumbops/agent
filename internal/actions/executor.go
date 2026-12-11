@@ -157,21 +157,48 @@ func resultAnnotations(actionID string, r protocol.Result) map[string]any {
 	return map[string]any{AnnotationLastActionID: actionID, AnnotationLastResult: string(b)}
 }
 
-func (e *Executor) rolloutRestart(ctx context.Context, a protocol.Action, start time.Time) protocol.Result {
-	ns, name := a.Params.Namespace, a.Params.Deployment
-	if ns == "" || name == "" {
-		return e.failed(start, "namespace and deployment parameters are required")
+func (e *Executor) rejected(start time.Time, format string, args ...any) protocol.Result {
+	return protocol.Result{
+		Status:     protocol.StatusRejected,
+		StartedAt:  start,
+		FinishedAt: e.Now().UTC(),
+		Message:    fmt.Sprintf(format, args...),
 	}
-	what := fmt.Sprintf("deployment %s/%s", ns, name)
-	d, err := e.Kube.GetDeployment(ctx, ns, name)
+}
+
+// workload resolves and reads the target of rollout-restart and scale.
+// When it returns a result, the action ends there.
+func (e *Executor) workload(ctx context.Context, a protocol.Action, start time.Time) (protocol.Workload, *kube.Workload, *protocol.Result) {
+	w, err := protocol.ResolveWorkload(a)
 	if err != nil {
-		return e.failed(start, "%s", describe(err, what))
+		r := e.rejected(start, "%s", err.Error())
+		return w, nil, &r
 	}
-	if r, ok := previousResult(d.Metadata.Annotations, a.ActionID); ok {
-		return r
+	obj, err := e.Kube.GetWorkload(ctx, kube.WorkloadResource(w.Kind), w.Namespace, w.Name)
+	if err != nil {
+		r := e.failed(start, "%s", describe(err, w.String()))
+		return w, nil, &r
+	}
+	if r, ok := previousResult(obj.Metadata.Annotations, a.ActionID); ok {
+		return w, nil, &r
+	}
+	return w, obj, nil
+}
+
+func (e *Executor) rolloutRestart(ctx context.Context, a protocol.Action, start time.Time) protocol.Result {
+	w, obj, done := e.workload(ctx, a, start)
+	if done != nil {
+		return *done
 	}
 	now := e.Now().UTC().Format(time.RFC3339)
-	res := e.succeeded(start, map[string]any{"restarted_at": now}, "rollout of %s/%s started", ns, name)
+	details := map[string]any{"restarted_at": now}
+	res := e.succeeded(start, details, "rollout of %s started", w)
+	if obj.Spec.UpdateStrategy != nil && obj.Spec.UpdateStrategy.Type == "OnDelete" {
+		// The template changes, but the controller replaces a pod only
+		// when it is deleted: say so instead of claiming a rollout.
+		details["on_delete"] = true
+		res.Message = fmt.Sprintf("%s restarted with updateStrategy OnDelete: its pods are replaced only when they are deleted", w)
+	}
 	// Same mechanism as "kubectl rollout restart": changing an annotation
 	// on the template starts a new rollout.
 	patch := map[string]any{
@@ -180,42 +207,34 @@ func (e *Executor) rolloutRestart(ctx context.Context, a protocol.Action, start 
 			"annotations": map[string]any{annotationRestartedAt: now},
 		}}},
 	}
-	if _, err := e.Kube.PatchDeployment(ctx, ns, name, patch); err != nil {
-		return e.failed(start, "%s", describe(err, what))
+	if _, err := e.Kube.PatchWorkload(ctx, kube.WorkloadResource(w.Kind), w.Namespace, w.Name, patch); err != nil {
+		return e.failed(start, "%s", describe(err, w.String()))
 	}
 	return res
 }
 
 func (e *Executor) scale(ctx context.Context, a protocol.Action, start time.Time) protocol.Result {
-	ns, name := a.Params.Namespace, a.Params.Deployment
-	if ns == "" || name == "" {
-		return e.failed(start, "namespace and deployment parameters are required")
+	w, obj, done := e.workload(ctx, a, start)
+	if done != nil {
+		return *done
 	}
 	if a.Params.Replicas == nil || *a.Params.Replicas < 0 {
 		return e.failed(start, "replica count missing or negative")
 	}
 	want := *a.Params.Replicas
-	what := fmt.Sprintf("deployment %s/%s", ns, name)
-	d, err := e.Kube.GetDeployment(ctx, ns, name)
-	if err != nil {
-		return e.failed(start, "%s", describe(err, what))
-	}
-	if r, ok := previousResult(d.Metadata.Annotations, a.ActionID); ok {
-		return r
-	}
 	prev := 1 // Kubernetes default when replicas is not set
-	if d.Spec.Replicas != nil {
-		prev = int(*d.Spec.Replicas)
+	if obj.Spec.Replicas != nil {
+		prev = int(*obj.Spec.Replicas)
 	}
 	res := e.succeeded(start, map[string]any{"previous_replicas": prev, "replicas": want},
-		"%s/%s scaled from %d to %d replicas", ns, name, prev, want)
-	// A single patch on the deployment: replicas and annotations change together.
+		"%s scaled from %d to %d replicas", w, prev, want)
+	// A single patch on the workload: replicas and annotations change together.
 	patch := map[string]any{
 		"metadata": map[string]any{"annotations": resultAnnotations(a.ActionID, res)},
 		"spec":     map[string]any{"replicas": want},
 	}
-	if _, err := e.Kube.PatchDeployment(ctx, ns, name, patch); err != nil {
-		return e.failed(start, "%s", describe(err, what))
+	if _, err := e.Kube.PatchWorkload(ctx, kube.WorkloadResource(w.Kind), w.Namespace, w.Name, patch); err != nil {
+		return e.failed(start, "%s", describe(err, w.String()))
 	}
 	return res
 }
