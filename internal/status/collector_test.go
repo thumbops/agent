@@ -22,6 +22,9 @@ func TestCollectorFollowsTheCluster(t *testing.T) {
 	if _, ok := c.Collect(now); ok {
 		t.Fatal("no summary before the caches sync")
 	}
+	if _, _, ok := c.NodeCounts(); ok {
+		t.Fatal("no node counts before the node cache syncs")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	c.Start(ctx)
@@ -38,6 +41,9 @@ func TestCollectorFollowsTheCluster(t *testing.T) {
 	s = waitFor(t, c, func(s protocol.ClusterStatus) bool { return s.Nodes.Total == 2 })
 	if s.Nodes.Ready != 1 {
 		t.Fatalf("nodes: %+v", s.Nodes)
+	}
+	if total, ready, ok := c.NodeCounts(); !ok || total != 2 || ready != 1 {
+		t.Fatalf("node counts: %d %d %v", total, ready, ok)
 	}
 }
 

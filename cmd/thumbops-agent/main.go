@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -22,12 +23,13 @@ import (
 	"github.com/thumbops/agent/internal/enroll"
 	"github.com/thumbops/agent/internal/health"
 	"github.com/thumbops/agent/internal/identity"
-	"github.com/thumbops/agent/internal/kube"
 	"github.com/thumbops/agent/internal/metrics"
 	"github.com/thumbops/agent/internal/policy"
 	"github.com/thumbops/agent/internal/protocol"
 	"github.com/thumbops/agent/internal/status"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -96,14 +98,8 @@ func main() {
 		}()
 	}
 
-	kcfg := kube.Config{Host: *kubeAPI, Token: *kubeToken, CAFile: *kubeCA}
-	if *kubeAPI == "" {
-		var err error
-		if kcfg, err = kube.InClusterConfig(); err != nil {
-			fatal("%v (outside the cluster use --kube-api)", err)
-		}
-	}
-	k, err := kube.New(kcfg)
+	userAgent := "thumbops-agent/" + version
+	cs, k, err := kubeClients(*kubeAPI, *kubeToken, *kubeCA, userAgent)
 	if err != nil {
 		fatal("Kubernetes client: %v", err)
 	}
@@ -116,27 +112,14 @@ func main() {
 		log.Warn("local policy missing or empty: every action will be rejected", "policy_file", *policyFile)
 	}
 
-	userAgent := "thumbops-agent/" + version
 	cfg := agent.Config{Version: version, HeartbeatInterval: *hbInterval, Logger: log, Metrics: m, Health: hs}
-
-	// client-go reads the same connection settings; BearerTokenFile is
-	// re-read because the ServiceAccount token rotates.
-	cs, err := kubernetes.NewForConfig(&rest.Config{
-		Host:            kcfg.Host,
-		BearerToken:     kcfg.Token,
-		BearerTokenFile: kcfg.TokenFile,
-		TLSClientConfig: rest.TLSClientConfig{CAFile: kcfg.CAFile},
-		UserAgent:       userAgent,
-	})
-	if err != nil {
-		fatal("Kubernetes client: %v", err)
-	}
 
 	if *statusOn {
 		collector := status.NewCollector(cs, pol.Status.ExcludeNamespaces)
 		collector.Start(ctx)
 		cfg.Status = collector
 		cfg.StatusInterval = *statusEvery
+		cfg.Nodes = collector // the heartbeat counts the nodes from the cache once synced
 	}
 
 	var b *backend.Client
@@ -164,7 +147,7 @@ func main() {
 		} else {
 			ns := *namespace
 			if ns == "" {
-				if ns, err = kube.InClusterNamespace(); err != nil {
+				if ns, err = inClusterNamespace(); err != nil {
 					fatal("%v (outside the cluster use --namespace or --state-dir)", err)
 				}
 			}
@@ -220,17 +203,59 @@ func readToken(path string) (string, error) {
 	return string(b), nil
 }
 
+// kubeClients builds the two clientsets from the same connection settings:
+// in the cluster the pod's ServiceAccount (its token file is re-read, because
+// it rotates), outside it the development flags. The API server is always
+// reached directly, never through HTTP(S)_PROXY: a proxy set for the backend
+// must not catch it. watch serves the informers and the identity Secret;
+// calls has a request timeout and a higher rate limit, for the actions, the
+// heartbeat and registration.
+func kubeClients(host, token, caFile, userAgent string) (watch, calls kubernetes.Interface, err error) {
+	cfg := &rest.Config{Host: host, BearerToken: token, TLSClientConfig: rest.TLSClientConfig{CAFile: caFile}}
+	if host == "" {
+		if cfg, err = rest.InClusterConfig(); err != nil {
+			return nil, nil, fmt.Errorf("%w (outside the cluster use --kube-api)", err)
+		}
+	}
+	cfg.UserAgent = userAgent
+	cfg.Proxy = func(*http.Request) (*url.URL, error) { return nil, nil }
+	if watch, err = kubernetes.NewForConfig(cfg); err != nil {
+		return nil, nil, err
+	}
+	// No timeout on the informers' client: it would cut their watches.
+	ccfg := rest.CopyConfig(cfg)
+	ccfg.Timeout = 30 * time.Second
+	ccfg.QPS, ccfg.Burst = 20, 40 // a drain polls every pod it evicted
+	if calls, err = kubernetes.NewForConfig(ccfg); err != nil {
+		return nil, nil, err
+	}
+	return watch, calls, nil
+}
+
+const serviceAccountDir = "/var/run/secrets/kubernetes.io/serviceaccount"
+
+// inClusterNamespace returns the namespace of the pod's ServiceAccount.
+func inClusterNamespace() (string, error) {
+	b, err := os.ReadFile(serviceAccountDir + "/namespace")
+	if err != nil {
+		return "", fmt.Errorf("pod namespace: %w", err)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
 // registerInfo collects the cluster data sent at registration.
-func registerInfo(ctx context.Context, k *kube.Client) (protocol.RegisterRequest, error) {
-	ver, err := k.ServerVersion(ctx)
+func registerInfo(ctx context.Context, k kubernetes.Interface) (protocol.RegisterRequest, error) {
+	ver, err := discovery.ToServerVersionInterfaceWithContext(k.Discovery()).ServerVersionWithContext(ctx)
 	if err != nil {
 		return protocol.RegisterRequest{}, fmt.Errorf("Kubernetes version: %w", err)
 	}
-	uid, err := k.NamespaceUID(ctx, "kube-system")
+	// The kube-system UID identifies the cluster even if the agent is
+	// reinstalled.
+	ns, err := k.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
 	if err != nil {
 		return protocol.RegisterRequest{}, fmt.Errorf("kube-system UID: %w", err)
 	}
-	return protocol.RegisterRequest{AgentVersion: version, KubernetesVersion: ver, ClusterUID: uid}, nil
+	return protocol.RegisterRequest{AgentVersion: version, KubernetesVersion: ver.GitVersion, ClusterUID: string(ns.UID)}, nil
 }
 
 func fatal(format string, args ...any) {
@@ -244,7 +269,7 @@ func fatal(format string, args ...any) {
 func selfPod() (namespace, name string) {
 	namespace, name = os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME")
 	if namespace == "" {
-		namespace, _ = kube.InClusterNamespace()
+		namespace, _ = inClusterNamespace()
 	}
 	if name == "" {
 		name, _ = os.Hostname()

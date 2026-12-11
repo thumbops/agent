@@ -26,7 +26,7 @@ descriptions.
 ## Commands
 
 ```
-go test -race ./...     # all tests (fake API server and mock backend)
+go test -race ./...     # all tests (client-go fake clientset and mock backend)
 go vet ./...
 gofmt -l .              # must print nothing
 test/chart/check.sh     # chart lint, render, kubeconform, manifest up to date
@@ -46,7 +46,6 @@ the mock backend in HTTPS mode). Never on a production cluster.
 | `cmd/thumbops-agent` | Flags, startup, initial registration |
 | `cmd/mock-backend` | Mock backend for development (HTTP, or HTTPS with mTLS) |
 | `internal/protocol` | Protocol v1 message types |
-| `internal/kube` | Minimal Kubernetes REST client (standard library only), used by the actions |
 | `internal/actions` | Runs rollout-restart, scale, cordon, uncordon, drain |
 | `internal/policy` | Cluster local policy (JSON from a ConfigMap) |
 | `internal/backend` | Backend HTTP client |
@@ -56,21 +55,25 @@ the mock backend in HTTPS mode). Never on a production cluster.
 | `internal/status` | Cluster status for the dashboard: client-go informers and the summary |
 | `internal/metrics` | Prometheus metrics on a private registry; nil-safe |
 | `internal/health` | Liveness and readiness state, HTTP handler for /healthz, /readyz, /metrics |
-| `internal/kubefake` | Fake API server for tests |
+| `internal/kubetest` | client-go fake clientset for tests, with reactors: denied verbs (403 and access reviews), PDBs on the Eviction API (429), transient node read errors (500), recorded patches and evictions, call counts |
 | `internal/mockbackend` | Mock backend for tests and development |
 | `charts/thumbops-agent` | Helm chart: the source of the installation |
 | `hack` | `gen-manifest.sh`: deploy/agent.yaml from the chart |
 | `test/chart` | Chart checks |
 | `test/e2e` | End-to-end tests on kind: the agent installed with the Helm chart against the mock backend with mTLS |
 
-## client-go and the REST client
+## client-go
 
-The cluster status uses client-go informers (`internal/status`), tested with
-the fake clientset. The actions still use the small REST client in
-`internal/kube`, written when the prototype had no access to
-proxy.golang.org; migrating them to client-go is fine if it simplifies the
-code, replacing or complementing the `kubefake` tests with the fake clientset
-or envtest. client-go logs through klog, which `main` routes to the same JSON
+Everything talks to the API server through client-go: the actions, the
+heartbeat and registration with the typed clientset, the cluster status with
+informers (`internal/status`), the identity with `SecretStore`. `main` builds
+two clientsets from the same settings (`kubeClients`): one without a request
+timeout for the informers and the Secret (a timeout would cut the watches),
+one with a 30 s timeout and a higher rate limit for actions, heartbeat and
+registration. Both bypass `HTTP(S)_PROXY`. Tests use the fake clientset;
+`internal/kubetest` adds the reactors the actions need. A field selector is
+ignored by the fake clientset, so code that relies on one also filters on
+the client side. client-go logs through klog, which `main` routes to the same JSON
 `slog` logger.
 
 ## Invariants not to break
@@ -142,7 +145,12 @@ Each one is covered by tests; if a change makes them fail, stop and understand w
 - **The status never blocks the actions.** Without the
   `thumbops-agent-status` RBAC the informers never sync, no status is sent,
   a warning is logged after a minute, and actions keep working; the status
-  resumes by itself once the RBAC is back.
+  resumes by itself once the RBAC is back. The heartbeat too: it takes the
+  node counts from the informer cache only once synced (`NodeSource`, never
+  blocking) and lists the nodes otherwise.
+- **A cheap heartbeat.** One SelfSubjectAccessReview per distinct
+  permission, and no node list while the informer cache is synced
+  (`TestHeartbeatAPICalls` counts them).
 - **Excluded namespaces are never listed.** Pods and deployments in the
   policy's `status.exclude_namespaces` never appear in the status (their
   requests still count in the aggregates, which carry no names).
